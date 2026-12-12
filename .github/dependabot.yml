@@ -19,5 +19,4 @@ updates:
       interval: "weekly"
       day: "sunday"
     cooldown:
-      default-days: 3
-      semver-major-days: 7
+      default-days: 3  # semver-major-days is unsupported for this ecosystem
