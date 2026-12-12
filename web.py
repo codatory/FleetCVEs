@@ -1,4 +1,12 @@
 """NiceGUI advisory inbox and localhost JSON API for FleetCVEs."""
+import sys
+
+# orjson carries unpatched CVE-2026-111182, CVE-2026-111186 and CVE-2026-111189, and no
+# fixed release exists. NiceGUI ships a stdlib json fallback that it selects when the
+# import fails, so block orjson here — before NiceGUI is imported below — and let the
+# app use it. This inbox is localhost-only and does not need orjson's throughput.
+sys.modules['orjson'] = None
+
 import asyncio
 import json
 from datetime import datetime
