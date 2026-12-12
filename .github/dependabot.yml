@@ -9,7 +9,7 @@ updates:
     directory: "/" # Location of package manifests
     schedule:
       interval: "weekly"
-      day: "Sunday"
+      day: "sunday"
     cooldown:
       default-days: 3
       semver-major-days: 7
