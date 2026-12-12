@@ -13,7 +13,7 @@ jobs:
         # Declared floor (pyproject requires-python >=3.11) and the interpreter this project actually runs on.
         python-version: ['3.11', '3.15']
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
