@@ -4,7 +4,7 @@ A small local advisory inbox backed by NVD, SQLite, NiceGUI, a JSON API, and a C
 
 ## Quick start
 
-Python 3.10+:
+Python 3.11+:
 
 ```bash
 python -m venv .venv
