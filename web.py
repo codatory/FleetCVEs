@@ -403,8 +403,11 @@ def index():
                             return
                         dialog.close()
                         refresh_rule_views()
-                        count = next(rule['archived_count'] for rule in store.rules_list() if rule['id'] == ident)
-                        ui.notify(f"Rule saved · {count} {'advisory' if count == 1 else 'advisories'} currently auto-filed")
+                        count = next((rule['archived_count'] for rule in store.rules_list() if rule['id'] == ident), None)
+                        if count is None:
+                            ui.notify('Rule saved')
+                        else:
+                            ui.notify(f"Rule saved · {count} {'advisory' if count == 1 else 'advisories'} currently auto-filed")
                     with ui.row():
                         ui.button('Create rule', on_click=save_rule)
                         ui.button('Cancel', on_click=dialog.close).props('flat')

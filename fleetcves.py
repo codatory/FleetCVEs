@@ -1,6 +1,7 @@
 """Local NVD advisory inbox; run `python -m fleetcves --help`."""
 import argparse
 import csv
+import fcntl
 import io
 import json
 import logging
@@ -12,13 +13,12 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import HTTPError, Request, urlopen
 
-from rules import _cpe_parts, _version, evaluate
+from rules import _version, _vulnerable_matches, evaluate
 
 DB_PATH = Path(os.environ.get('FLEETCVES_DB', 'fleetcves.sqlite3'))
 NVD_BASE = os.environ.get('NVD_API_BASE', 'https://services.nvd.nist.gov/rest/json').rstrip('/')
-_last_request = 0.0
 log = logging.getLogger(__name__)
 _request_lock = threading.Lock()
 _sync_lock = threading.Lock()
@@ -113,37 +113,64 @@ def rows(sql, params=()):
         return [dict(row) for row in db.execute(sql, params)]
 
 
+def _pace(interval):
+    """Pace NVD calls across processes; a wall-clock timestamp beside the DB outlives any single run."""
+    path = DB_PATH.parent / f'{DB_PATH.name}.throttle'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, 'a+') as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            handle.seek(0)
+            try:
+                delay = interval - (time.time() - float(handle.read()))
+            except ValueError:
+                delay = 0.0
+            if delay > 0:
+                time.sleep(delay)
+            handle.seek(0)
+            handle.truncate()
+            handle.write(f'{time.time():.6f}')
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
 def request(endpoint, params):
-    global _last_request
-    with _request_lock:
-        # 5 / 30s public, 50 / 30s keyed; serialized even across UI and CLI threads.
-        interval = 0.65 if os.environ.get('NVD_API_KEY') else 6.1
-        delay = interval - (time.monotonic() - _last_request)
-        if delay > 0:
-            time.sleep(delay)
-        headers = {'User-Agent': 'FleetCVEs/0.2'}
-        if os.environ.get('NVD_API_KEY'):
-            headers['apiKey'] = os.environ['NVD_API_KEY']
-        _last_request = time.monotonic()
-        with urlopen(Request(f'{NVD_BASE}/{endpoint}?{urlencode(params)}', headers=headers), timeout=45) as response:
-            return json.load(response)
+    """Fetch one NVD page; paced across threads and processes, retried on transient failures."""
+    keyed = bool(os.environ.get('NVD_API_KEY'))
+    headers = {'User-Agent': 'FleetCVEs/0.2'}
+    if keyed:
+        headers['apiKey'] = os.environ['NVD_API_KEY']
+    # 5 / 30s public, 50 / 30s keyed.
+    interval = 0.65 if keyed else 6.1
+    for attempt in range(5):
+        try:
+            with _request_lock:
+                _pace(interval)
+                with urlopen(Request(f'{NVD_BASE}/{endpoint}?{urlencode(params)}', headers=headers), timeout=45) as response:
+                    return json.load(response)
+        except HTTPError as exc:
+            # Anonymous 403 can be rate limiting; a keyed 403 and other 4xx are real failures.
+            if not (exc.code == 429 or exc.code >= 500 or (exc.code == 403 and not keyed)) or attempt == 4:
+                raise
+            wait = 5 * 2 ** attempt
+            try:
+                wait = max(wait, min(120, int(exc.headers['Retry-After'])))
+            except (KeyError, TypeError, ValueError):
+                pass
+        except OSError:
+            if attempt == 4:
+                raise
+            wait = 5 * 2 ** attempt
+        time.sleep(wait)
 
 
 def _matches(cve):
-    """Index vulnerable CPE vendor/product pairs; retain raw configurations for decisions."""
-    found = set()
-    def visit(node):
-        for match in node.get('cpeMatch', []):
-            if match.get('vulnerable') is True:
-                parts = _cpe_parts(match.get('criteria'))
-                if parts and parts[3] not in ('*', '-') and parts[4] not in ('*', '-'):
-                    found.add((parts[3], parts[4]))
-        for child in node.get('children', []):
-            visit(child)
-    for configuration in cve.get('configurations', []):
-        for node in configuration.get('nodes', []):
-            visit(node)
-    return sorted(found)
+    """Index vulnerable CPE vendor/product pairs with the same matcher the rule engine uses."""
+    matches = _vulnerable_matches(cve)
+    if matches is None:
+        return []
+    return sorted({(parts[3], parts[4]) for _, parts in matches
+                   if parts[3] not in ('*', '-') and parts[4] not in ('*', '-')})
 
 
 def _enabled(db):
@@ -182,15 +209,17 @@ def sync_advisories(on_progress=None):
             log.info('NVD %s: starting at offset %s', f'{start.isoformat()} through {window_end.isoformat()}' if start else 'initial crawl', index)
             while True:
                 data = request('cves/2.0', {**params, 'startIndex': index})
-                items = data['vulnerabilities']
-                count = data['totalResults']
+                items = data.get('vulnerabilities') or []
+                count = data.get('totalResults', 0)
                 if not items and index < count:
                     raise ValueError('NVD returned an incomplete advisory page')
                 with database() as db:
                     active = _enabled(db)
                     for item in items:
-                        cve = item['cve']
-                        ident = cve['id']
+                        cve = item.get('cve') or {}
+                        ident = cve.get('id')
+                        if not ident:
+                            continue
                         raw = json.dumps(cve, separators=(',', ':'), sort_keys=True)
                         severity = _severity(cve)
                         description = next((d['value'] for d in cve.get('descriptions', []) if d.get('lang') == 'en'), '')

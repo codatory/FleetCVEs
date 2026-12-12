@@ -3,9 +3,11 @@ import csv
 import io
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError, URLError
 
 import fleetcves as app
 import web
@@ -257,6 +259,55 @@ class AdvisoryTest(unittest.TestCase):
             db.execute("DELETE FROM metadata WHERE key='products_text_v1'")
         app.initialize()
         self.assertEqual(app.advisories(state='all')[0]['products'], 'acme/router')
+
+    def test_matches_uses_the_conservative_rule_engine(self):
+        self.assertEqual(app._matches(advisory()), [('acme', 'router')])
+        negated = advisory()
+        negated['configurations'][0]['nodes'][0]['negate'] = True
+        self.assertEqual(app._matches(negated), [])
+        self.assertEqual(app._matches({'id': 'CVE-2026-0000'}), [])
+        wildcard = advisory(matches=[{'vulnerable': True, 'criteria': 'cpe:2.3:o:acme:*:*:*:*:*:*:*:*:*'}])
+        self.assertEqual(app._matches(wildcard), [])
+
+    def test_sync_skips_records_without_a_cve_id(self):
+        with patch.object(app, 'request', return_value={'vulnerabilities': [{'cve': {}}, {'oops': True}, {'cve': advisory()}], 'totalResults': 3}):
+            self.assertEqual(app.sync_advisories(), 3)
+        self.assertEqual(app.advisory_count(state='all'), 1)
+
+    def test_sync_tolerates_payloads_without_total_results(self):
+        with patch.object(app, 'request', return_value={'vulnerabilities': [{'cve': advisory()}]}):
+            self.assertEqual(app.sync_advisories(), 1)
+        self.assertEqual(app.advisory_count(state='all'), 1)
+
+    def test_request_retries_transient_network_failures(self):
+        page = {'vulnerabilities': [], 'totalResults': 0}
+        with patch.object(app, 'urlopen', side_effect=[URLError('reset'), URLError('reset'), io.StringIO(json.dumps(page))]) as urlopen_mock, patch('time.sleep'):
+            self.assertEqual(app.request('cves/2.0', {}), page)
+        self.assertEqual(urlopen_mock.call_count, 3)
+
+    def test_request_fails_fast_on_persistent_client_errors(self):
+        with patch.object(app, 'urlopen', side_effect=HTTPError('https://nvd.test', 400, 'Bad Request', {}, None)) as urlopen_mock, patch('time.sleep'):
+            with self.assertRaises(HTTPError):
+                app.request('cves/2.0', {})
+        self.assertEqual(urlopen_mock.call_count, 1)
+
+    def test_request_honours_retry_after_on_rate_limits(self):
+        page = {'vulnerabilities': [], 'totalResults': 0}
+        throttled = HTTPError('https://nvd.test', 429, 'Too Many Requests', {'Retry-After': '30'}, None)
+        with patch.object(app, 'urlopen', side_effect=[throttled, io.StringIO(json.dumps(page))]) as urlopen_mock, patch('time.sleep') as sleep_mock:
+            self.assertEqual(app.request('cves/2.0', {}), page)
+        self.assertEqual(urlopen_mock.call_count, 2)
+        self.assertTrue(any(call.args[0] >= 30 for call in sleep_mock.call_args_list))
+
+    def test_pace_serializes_with_a_wall_clock_timestamp_file(self):
+        path = app.DB_PATH.parent / f'{app.DB_PATH.name}.throttle'
+        with patch('time.sleep') as sleep_mock:
+            app._pace(10)
+            stamp = float(path.read_text())
+            self.assertAlmostEqual(stamp, time.time(), delta=5)
+            app._pace(10)
+            self.assertTrue(any(call.args[0] >= 9 for call in sleep_mock.call_args_list))
+            self.assertGreaterEqual(float(path.read_text()), stamp)
 
 
     def test_legacy_completed_record_is_not_relabelled_as_resolved(self):
