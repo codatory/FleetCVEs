@@ -240,6 +240,24 @@ class AdvisoryTest(unittest.TestCase):
         self.assertEqual(app.advisory_count(vendor='acme', product='router', state='all'), 1)
         self.assertEqual(app.advisory_detail(cve['id'])['configurations'], cve['configurations'])
 
+    def test_backfill_also_fills_products_text_column(self):
+        cve = advisory()
+        self.sync(cve)
+        with app.database() as db:
+            db.execute('DELETE FROM advisory_products WHERE cve_id=?', (cve['id'],))
+            db.execute("UPDATE cves SET products='' WHERE id=?", (cve['id'],))
+            db.execute("DELETE FROM metadata WHERE key='advisory_products_v1'")
+        app.initialize()
+        self.assertEqual(app.advisories(state='all')[0]['products'], 'acme/router')
+
+    def test_repair_pass_fills_products_text_on_already_migrated_databases(self):
+        self.sync(advisory())
+        with app.database() as db:
+            db.execute("UPDATE cves SET products='' WHERE id='CVE-2026-1234'")
+            db.execute("DELETE FROM metadata WHERE key='products_text_v1'")
+        app.initialize()
+        self.assertEqual(app.advisories(state='all')[0]['products'], 'acme/router')
+
 
     def test_legacy_completed_record_is_not_relabelled_as_resolved(self):
         self.sync(advisory())
@@ -273,6 +291,10 @@ class PresentationTest(unittest.TestCase):
         self.assertEqual(web.rule_summary({'kind': 'baseline', 'vendor': 'cisco', 'product': 'ios_xe', 'branch': '17.6', 'minimum_version': '17.6.6'}),
                          'Minimum deployed version · cisco / ios_xe · branch 17.6 · ≥ 17.6.6')
         self.assertEqual(web.readable_date('2026-09-18T10:00:00.000Z'), 'Sep 18, 2026')
+
+    def test_unparseable_dates_render_verbatim_instead_of_raising(self):
+        self.assertEqual(web.readable_date('not-a-date'), 'not-a-date')
+        self.assertEqual(web.readable_date(None), '—')
 
 
 if __name__ == '__main__':

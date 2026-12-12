@@ -3,7 +3,8 @@ name = "fleetcves"
 version = "0.1.0"
 description = "Local NVD advisory inbox"
 requires-python = ">=3.11"
-dependencies = ["nicegui>=4,<5", "fastapi>=0.143.1", "pydantic>=2.9"]
+# nicegui 4.2+ replaced vulnerable orjson with meteorjson; never resolve 4.0/4.1.
+dependencies = ["nicegui>=4.2,<5", "fastapi>=0.143.1", "pydantic>=2.9"]
 
 [project.scripts]
 fleetcves = "fleetcves:main"

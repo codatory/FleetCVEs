@@ -170,7 +170,13 @@ async def startup():
 
 
 def readable_date(value):
-    return datetime.fromisoformat(value.replace('Z', '+00:00')).strftime('%b %d, %Y').replace(' 0', ' ') if value else '—'
+    if not value:
+        return '—'
+    try:
+        return datetime.fromisoformat(value.replace('Z', '+00:00')).strftime('%b %d, %Y').replace(' 0', ' ')
+    except ValueError:
+        log.warning('Unparseable advisory date: %r', value)
+        return value
 
 
 def product_summary(products):
@@ -383,6 +389,9 @@ def index():
                     rule_kind.on_value_change(lambda e: (rule_branch.set_visibility(e.value == 'baseline'), rule_minimum.set_visibility(e.value in ('baseline', 'older')), explanation.set_visibility(e.value == 'baseline'), older_explanation.set_visibility(e.value == 'older')))
                     rule_reason = ui.input('Reason (required if not deployed)').props('placeholder="Product not deployed"').classes('w-full')
                     def save_rule():
+                        if not pairs or not (0 <= pair.value < len(pairs)):
+                            ui.notify('No product mapping available for this advisory.', type='negative')
+                            return
                         selected = pairs[pair.value]
                         try:
                             ident = store.add_rule(rule_kind.value, selected['vendor'], selected['product'],
@@ -454,7 +463,7 @@ def index():
                             if item.get('disposition'):
                                 ui.button('Reopen', on_click=lambda _, cid=item['id']: change(lambda: store.set_disposition(cid, None), show_items.refresh)).props('flat dense').tooltip('Clear manual decision and reapply rules')
                             ui.button('Edit notes' if item.get('notes') else 'Add note', on_click=lambda _, i=item: edit_notes(i)).props('flat dense')
-                            if item.get('products'):
+                            if store.advisory_products(item['id']):
                                 ui.button('Create rule', on_click=lambda _, cid=item['id']: product_rule(cid)).props('flat dense')
                         if item.get('notes'):
                             ui.label('Note: ' + item['notes']).classes('text-xs text-gray-600 whitespace-pre-wrap')

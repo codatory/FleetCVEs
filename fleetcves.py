@@ -80,9 +80,20 @@ def initialize():
             db.execute("INSERT INTO metadata VALUES ('cvss_v2_severity_v1','1')")
         if not db.execute("SELECT 1 FROM metadata WHERE key='advisory_products_v1'").fetchone():
             for record in db.execute('SELECT id,raw FROM cves WHERE raw IS NOT NULL'):
+                matches = _matches(json.loads(record['raw']))
                 db.executemany('INSERT OR IGNORE INTO advisory_products VALUES (?,?,?)',
-                               ((record['id'], v, p) for v, p in _matches(json.loads(record['raw']))))
+                               ((record['id'], v, p) for v, p in matches))
+                db.execute('UPDATE cves SET products=? WHERE id=?',
+                           (', '.join(f'{v}/{p}' for v, p in matches), record['id']))
             db.execute("INSERT INTO metadata VALUES ('advisory_products_v1','1')")
+        if not db.execute("SELECT 1 FROM metadata WHERE key='products_text_v1'").fetchone():
+            # Databases migrated before the products text column existed hold the pairs
+            # only in advisory_products; rebuild the display column from them once.
+            for (ident,) in db.execute("SELECT id FROM cves WHERE products='' AND EXISTS (SELECT 1 FROM advisory_products ap WHERE ap.cve_id=cves.id)"):
+                pairs = db.execute('SELECT vendor,product FROM advisory_products WHERE cve_id=? ORDER BY vendor,product', (ident,)).fetchall()
+                db.execute('UPDATE cves SET products=? WHERE id=?',
+                           (', '.join(f'{row[0]}/{row[1]}' for row in pairs), ident))
+            db.execute("INSERT INTO metadata VALUES ('products_text_v1','1')")
         db.execute('''CREATE TABLE IF NOT EXISTS triage (
             cve_id TEXT PRIMARY KEY REFERENCES cves(id), notes TEXT NOT NULL DEFAULT '',
             completed_at TEXT, reviewed_modified TEXT, disposition TEXT, rule_ids TEXT,

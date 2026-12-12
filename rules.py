@@ -30,7 +30,12 @@ def _cpe_parts(criteria):
 def _version(value):
     if not isinstance(value, str) or not _NUMERIC.fullmatch(value):
         return None
-    return tuple(map(int, value.split('.')))
+    try:
+        return tuple(map(int, value.split('.')))
+    except ValueError:
+        # Python 3.11+ refuses int() on digit strings over 4300 chars; an
+        # unparseable version must read as "not covered" so the advisory stays in the Inbox.
+        return None
 
 
 def _compare(left, right):

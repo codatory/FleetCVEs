@@ -2,7 +2,7 @@
 
 import unittest
 
-from rules import evaluate
+from rules import _version, evaluate
 
 
 def cpe(product='widget', version='1.4', vendor='acme'):
@@ -92,6 +92,14 @@ class EvaluateTest(unittest.TestCase):
 
     def test_missing_configuration_is_not_assumed_safe(self):
         self.assertIsNone(evaluate({}, [rule(1)]))
+
+    def test_unrepresentable_versions_stay_inbox_instead_of_crashing(self):
+        huge = '9' * 5000
+        self.assertIsNone(_version(huge))
+        self.assertIsNone(evaluate(advisory(match(cpe(version=huge))),
+                                   [rule(5, 'exclude', minimum_version='17.1.3', reason='Older releases retired')]))
+        self.assertIsNone(evaluate(advisory(match(cpe(version=huge))),
+                                   [rule(3, 'baseline', branch='17.6', minimum_version='17.6.6')]))
 
 
 if __name__ == '__main__':
