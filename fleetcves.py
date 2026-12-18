@@ -24,6 +24,7 @@ from urllib.request import HTTPError, Request, urlopen
 
 import csaf
 import enrichment
+import rules as rules_engine
 from rules import (
     _branch_contains,
     _csaf_affected_products,
@@ -2265,6 +2266,198 @@ def preview_rule_products(vendor: str, product_spec: str | list[str]) -> list[st
         return []
     with database() as db:
         return sorted(_matching_db_products(db, vendor, product_patterns(normalized)))
+
+
+def product_version_profile(
+    vendor: str,
+    product_spec: str | list[str],
+    sample_limit: int = 60,
+) -> dict[str, Any]:
+    """Summarize observed version numbers, branches, and recent samples for matching vendor products."""
+    vendor = (vendor or '').strip()
+    empty: dict[str, Any] = {
+        'vendor': vendor,
+        'matched_products': [],
+        'sampled_cves': 0,
+        'min_version': None,
+        'max_version': None,
+        'branches': [],
+        'examples': [],
+        'raw_samples': [],
+        'recent_cves': [],
+    }
+    if not vendor:
+        return empty
+    try:
+        normalized = _normalize_rule_products(product_spec)
+    except ValueError:
+        return empty
+    with database() as db:
+        matched = sorted(_matching_db_products(db, vendor, product_patterns(normalized)))
+        if not matched:
+            return empty
+        v_aliases = _approved_vendor_aliases(db)
+        p_aliases = _approved_product_aliases(db)
+        cap = min(max(int(sample_limit), 1), 200)
+        sampled_rows: list[sqlite3.Row] = []
+        seen_cves: set[str] = set()
+        for i in range(0, len(matched), 500):
+            chunk = matched[i:i + 500]
+            placeholders = ','.join('?' for _ in chunk)
+            for row in db.execute(
+                f'''SELECT DISTINCT c.id, c.published, c.sources, r.raw FROM advisory_products ap
+                    JOIN cves c ON c.id=ap.cve_id
+                    LEFT JOIN advisory_raw r ON r.cve_id=c.id
+                    WHERE ap.vendor=? AND ap.product IN ({placeholders})
+                    ORDER BY c.published DESC, c.id DESC LIMIT ?''',  # noqa: S608
+                (vendor, *chunk, cap),
+            ):
+                if row['id'] not in seen_cves:
+                    seen_cves.add(row['id'])
+                    sampled_rows.append(row)
+        sampled_rows.sort(key=lambda r: (r['published'] or '', r['id']), reverse=True)
+        sampled_rows = sampled_rows[:cap]
+
+        prod_set = {p.casefold() for p in matched}
+        v_cf = vendor.casefold()
+        versions: dict[tuple[int, ...], str] = {}
+        raw_samples: list[str] = []
+        seen_raw: set[str] = set()
+        recent_cves: list[dict[str, Any]] = []
+
+        def record_ver(raw_val: Any, per_cve: list[str]) -> None:
+            if not isinstance(raw_val, str):
+                return
+            ver = rules_engine._advisory_version(raw_val)
+            if ver is not None:
+                text = '.'.join(map(str, ver))
+                versions.setdefault(ver, text)
+                if text not in per_cve:
+                    per_cve.append(text)
+
+        def record_raw(text: Any, per_cve: list[str]) -> None:
+            if not isinstance(text, str):
+                return
+            cleaned = ' '.join(text.split()).strip()
+            if not cleaned or cleaned in ('*', '-'):
+                return
+            if cleaned.casefold() not in seen_raw and len(raw_samples) < 6:
+                seen_raw.add(cleaned.casefold())
+                raw_samples.append(cleaned)
+            if cleaned not in per_cve:
+                per_cve.append(cleaned)
+
+        for row in sampled_rows:
+            doc = _load_raw(row['raw'])
+            if not isinstance(doc, dict):
+                continue
+            cve_vers: list[str] = []
+            if 'document' not in doc:
+                for cfg in doc.get('configurations') or []:
+                    if not isinstance(cfg, dict):
+                        continue
+                    for node in cfg.get('nodes') or []:
+                        stack = [node]
+                        while stack:
+                            current = stack.pop()
+                            if not isinstance(current, dict):
+                                continue
+                            for match in current.get('cpeMatch') or []:
+                                if not isinstance(match, dict) or not match.get('vulnerable', True):
+                                    continue
+                                parts = rules_engine._cpe_parts(match.get('criteria'))
+                                if not parts or parts[3].casefold() != v_cf or parts[4].casefold() not in prod_set:
+                                    continue
+                                if parts[5] not in ('*', '-'):
+                                    record_ver(parts[5], cve_vers)
+                                for key in ('versionStartIncluding', 'versionStartExcluding', 'versionEndExcluding', 'versionEndIncluding'):
+                                    record_ver(match.get(key), cve_vers)
+                            stack.extend(current.get('children') or [])
+                if doc.get('affected'):
+                    for entry in rules_engine.nvd_affected_entries(doc, v_aliases, p_aliases):
+                        if (entry.get('vendor') or '').casefold() != v_cf or (entry.get('product') or '').casefold() not in prod_set:
+                            continue
+                        bounds = entry.get('bounds')
+                        if bounds:
+                            lo, _, hi, hi_exc = bounds
+                            if lo is not None:
+                                text = '.'.join(map(str, lo))
+                                versions.setdefault(lo, text)
+                                if text not in cve_vers:
+                                    cve_vers.append(text)
+                            if hi is not None and not hi_exc:
+                                text = '.'.join(map(str, hi))
+                                versions.setdefault(hi, text)
+                                if text not in cve_vers:
+                                    cve_vers.append(text)
+                        elif entry.get('range_text'):
+                            record_raw(entry['range_text'], cve_vers)
+
+            csaf_docs = (
+                [doc]
+                if 'document' in doc
+                else (_linked_csaf_documents(db, row['id']) if 'csaf' in (row['sources'] or '') else [])
+            )
+            for cd in csaf_docs:
+                by_name, by_id, rel_refs, _, branch_ctx = rules_engine._csaf_nodes(cd)
+                for vuln in cd.get('vulnerabilities') or []:
+                    if not isinstance(vuln, dict):
+                        continue
+                    status = vuln.get('product_status') or {}
+                    if not isinstance(status, dict):
+                        continue
+                    for key in ('known_affected', 'first_affected', 'under_investigation', 'fixed', 'first_fixed'):
+                        for pid in rules_engine._csaf_values(status.get(key)):
+                            node = rules_engine._csaf_resolve(pid, by_name, by_id)
+                            if not node:
+                                continue
+                            ident = rules_engine._csaf_identification(node, by_id, rel_refs, branch_ctx, v_aliases, p_aliases)
+                            if not ident or ident[0].casefold() != v_cf or ident[1].casefold() not in prod_set:
+                                continue
+                            rngs = rules_engine._csaf_node_raw_ranges(node)
+                            if rngs:
+                                for lo, _, hi, hi_exc in rngs:
+                                    if lo is not None:
+                                        text = '.'.join(map(str, lo))
+                                        versions.setdefault(lo, text)
+                                        if text not in cve_vers:
+                                            cve_vers.append(text)
+                                    if hi is not None and not hi_exc:
+                                        text = '.'.join(map(str, hi))
+                                        versions.setdefault(hi, text)
+                                        if text not in cve_vers:
+                                            cve_vers.append(text)
+                            else:
+                                raw_name = node.get('name') or (node.get('product') or {}).get('name')
+                                record_raw(raw_name, cve_vers)
+            if cve_vers and len(recent_cves) < 5:
+                recent_cves.append({
+                    'id': row['id'],
+                    'published': row['published'],
+                    'versions': cve_vers[:6],
+                })
+
+        sorted_vers = sorted(versions.keys())
+        branches: list[str] = []
+        examples: list[str] = []
+        seen_branches: set[str] = set()
+        for ver in reversed(sorted_vers):
+            branch = f'{ver[0]}.{ver[1]}' if len(ver) >= 2 else str(ver[0])
+            if branch not in seen_branches:
+                seen_branches.add(branch)
+                branches.append(branch)
+                examples.append(versions[ver])
+        return {
+            'vendor': vendor,
+            'matched_products': matched,
+            'sampled_cves': len(sampled_rows),
+            'min_version': versions[sorted_vers[0]] if sorted_vers else None,
+            'max_version': versions[sorted_vers[-1]] if sorted_vers else None,
+            'branches': branches[:8],
+            'examples': examples[:6],
+            'raw_samples': raw_samples[:4],
+            'recent_cves': recent_cves,
+        }
 
 
 def vendor_products(vendor: str) -> list[dict[str, Any]]:

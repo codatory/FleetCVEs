@@ -237,6 +237,13 @@ def api_vendor_products(vendor: str):
     return store.vendor_products(vendor)
 
 
+@app.get('/api/vendors/{vendor:path}/versions')
+def api_vendor_versions(vendor: str, product: str = '', limit: int = 60):
+    if not product.strip():
+        raise HTTPException(400, 'Specify product')
+    return store.product_version_profile(vendor, product, sample_limit=limit)
+
+
 @app.put('/api/rules/{rule_id}/enabled')
 def api_rule_enabled(rule_id: int, data: Enabled):
     apply(store.set_rule_enabled, rule_id, data.enabled)
@@ -477,6 +484,21 @@ def uncovered_summary(uncovered: list[str] | None, limit: int = 4) -> str:
     shown = [item.replace('/', ' / ', 1) for item in uncovered[:limit]]
     suffix = f' +{len(uncovered) - limit} more' if len(uncovered) > limit else ''
     return 'Uncovered: ' + ', '.join(shown) + suffix
+
+
+def version_profile_summary(profile: dict[str, Any] | None) -> str:
+    """Compact 1-line summary of observed version numbers for a vendor/product selection."""
+    if not profile or not profile.get('sampled_cves'):
+        return ''
+    examples = profile.get('examples') or []
+    if examples:
+        lo, hi = profile.get('min_version'), profile.get('max_version')
+        span = lo if lo == hi else f'{lo} – {hi}'
+        return f"Observed versions: {span} · e.g. {', '.join(examples[:5])}"
+    raw = profile.get('raw_samples') or []
+    if raw:
+        return f"No numeric versions yet ({profile['sampled_cves']} advisories) · seen: {', '.join(raw[:3])}"
+    return f"No version numbers observed in {profile['sampled_cves']} advisories"
 
 
 def inbox_reason_parts(
@@ -986,16 +1008,27 @@ def index():
                 value=existing['product'] if existing else initial_products,
             ).props('rows=4 dense outlined').classes('w-full font-mono text-xs')
             preview_label = ui.label('').classes('text-xs text-gray-700')
+            versions_label = ui.label('').classes('text-xs font-medium text-blue-900 bg-blue-50 border border-blue-200 rounded px-2.5 py-1.5 w-full')
+            versions_label.set_visibility(False)
 
             def update_preview() -> None:
-                matched = store.preview_rule_products(rvendor.value or '', rproduct.value or '')
-                if not (rvendor.value or '').strip() or not (rproduct.value or '').strip():
+                v_txt = (rvendor.value or '').strip()
+                p_txt = (rproduct.value or '').strip()
+                if not v_txt or not p_txt:
                     preview_label.text = ''
-                elif not matched:
+                    versions_label.set_visibility(False)
+                    return
+                profile = store.product_version_profile(v_txt, p_txt, sample_limit=40)
+                matched = profile['matched_products']
+                if not matched:
                     preview_label.text = 'Matches 0 known products currently in DB (will still match future CVEs).'
+                    versions_label.set_visibility(False)
                 else:
                     sample = ', '.join(matched[:6]) + (f' +{len(matched) - 6} more' if len(matched) > 6 else '')
                     preview_label.text = f"Matches {len(matched)} known {'product' if len(matched) == 1 else 'products'}: {sample}"
+                    v_summary = version_profile_summary(profile)
+                    versions_label.text = v_summary
+                    versions_label.set_visibility(bool(v_summary))
 
             rvendor.on_value_change(lambda _: update_preview())
             rproduct.on_value_change(lambda _: update_preview())
@@ -1099,15 +1132,21 @@ def index():
             if hidden:
                 ui.label(f"{hidden} already-excluded {'product' if hidden == 1 else 'products'} hidden.").classes('text-xs text-gray-600')
             pair = ui.select({i: _pair_option_label(p) for i, p in enumerate(pairs)}, value=0, label='Product').props('dense outlined').classes('w-full')
+            pair_versions_label = ui.label('').classes('text-xs font-medium text-blue-900 bg-blue-50 border border-blue-200 rounded px-2.5 py-1.5 w-full')
+            pair_versions_label.set_visibility(False)
 
             existing_container = ui.column().classes('w-full gap-1.5 bg-gray-50 border border-gray-300 rounded p-3')
 
             def refresh_existing_rules() -> None:
                 existing_container.clear()
                 if pair.value is None or not (0 <= pair.value < len(pairs)):
+                    pair_versions_label.set_visibility(False)
                     existing_container.set_visibility(False)
                     return
                 sel = pairs[pair.value]
+                v_summary = version_profile_summary(store.product_version_profile(sel['vendor'], [sel['product']], sample_limit=40))
+                pair_versions_label.text = v_summary
+                pair_versions_label.set_visibility(bool(v_summary))
                 vendor_rules = [r for r in all_rules if r['vendor'].casefold() == sel['vendor'].casefold()]
                 if not vendor_rules:
                     existing_container.set_visibility(False)
@@ -1738,6 +1777,36 @@ def index():
                                     ui.label('No matching products.').classes('text-sm text-gray-700 p-4')
                                     return
 
+                                def open_versions_dialog(vendor_name: str, product_name: str) -> None:
+                                    prof = store.product_version_profile(vendor_name, [product_name], sample_limit=80)
+                                    with dialog_host, ui.dialog() as vdialog, ui.card().classes('w-full max-w-lg'):
+                                        ui.label(f'{vendor_name} / {product_name}').classes('font-mono text-base font-bold text-gray-900 break-all')
+                                        ui.label(f"Sampled {prof['sampled_cves']} most recent {'advisory' if prof['sampled_cves'] == 1 else 'advisories'}").classes('text-xs text-gray-600')
+                                        if prof['examples']:
+                                            lo, hi = prof['min_version'], prof['max_version']
+                                            span = lo if lo == hi else f'{lo} – {hi}'
+                                            with ui.column().classes('w-full bg-blue-50 border border-blue-200 rounded p-3 gap-1.5'):
+                                                ui.label(f'Observed range: {span}').classes('text-sm font-semibold text-blue-950')
+                                                if prof['branches']:
+                                                    ui.label('Branches: ' + ', '.join(prof['branches'])).classes('text-xs text-blue-900')
+                                                ui.label('Example versions: ' + ', '.join(prof['examples'])).classes('font-mono text-xs text-blue-950')
+                                        elif prof['raw_samples']:
+                                            ui.label('No numeric versions observed yet · seen: ' + ', '.join(prof['raw_samples'])).classes('text-sm text-amber-950 bg-amber-50 border border-amber-300 rounded p-3 w-full')
+                                        else:
+                                            ui.label('No specific version strings observed in sampled advisories.').classes('text-sm text-gray-700 bg-gray-50 border border-gray-200 rounded p-3 w-full')
+                                        if prof['recent_cves']:
+                                            with ui.column().classes('w-full gap-1'):
+                                                ui.label('Recent advisories').classes('text-xs font-bold uppercase tracking-wide text-gray-700')
+                                                for rc in prof['recent_cves']:
+                                                    ui.label(f"{rc['id']} ({_short_date(rc['published'])}): {', '.join(rc['versions'])}").classes('font-mono text-xs text-gray-800 break-words')
+                                        with ui.row().classes('w-full justify-end gap-2 mt-2'):
+                                            ui.button(
+                                                'New rule',
+                                                on_click=lambda: (vdialog.close(), open_rule_dialog(initial_vendor=vendor_name, initial_products=product_name, initial_kind='deployed')),
+                                            ).props('outline dense no-caps color=primary')
+                                            ui.button('Close', on_click=vdialog.close).props('unelevated dense no-caps color=grey-8')
+                                    vdialog.open()
+
                                 with ui.column().classes('w-full bg-white border border-gray-300 rounded-lg divide-y divide-gray-200 gap-0 overflow-hidden'):
                                     for item in filtered[:250]:
                                         pname = item['product']
@@ -1749,7 +1818,10 @@ def index():
                                                     selected_products.discard(p)
                                                 show_vendor_products.refresh()
                                             ui.checkbox(value=pname in selected_products, on_change=toggle_p).props('dense')
-                                            ui.label(pname).classes('font-mono text-sm text-gray-900 flex-1 min-w-48 break-all')
+                                            ui.label(pname).classes('font-mono text-sm text-gray-900 flex-1 min-w-48 break-all cursor-pointer hover:text-blue-800').on(
+                                                'click', lambda _, v=active_vendor, p=pname: open_versions_dialog(v, p)
+                                            )
+                                            ui.button('Versions', on_click=lambda _, v=active_vendor, p=pname: open_versions_dialog(v, p)).props('outline dense no-caps size=xs color=grey-8')
                                             ui.label(f"{item['cve_count']:,} CVEs").classes('text-xs font-medium text-gray-700 shrink-0')
                                             inbox_cnt = item['inbox_count'] or 0
                                             if inbox_cnt:

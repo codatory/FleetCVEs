@@ -231,6 +231,36 @@ class WebApiTest(unittest.TestCase):
         self.assertIn('May affect BIG-IP', affected3)
         self.assertEqual(unruled3, 'No rule yet: f5 / f5os')
 
+    def test_product_version_profile_api_and_summary(self):
+        cve_v1 = {
+            'id': 'CVE-2026-2001',
+            'lastModified': '2026-02-01T00:00:00.000Z',
+            'published': '2026-02-01T00:00:00.000Z',
+            'descriptions': [{'lang': 'en', 'value': 'BIG-IQ ADC bug'}],
+            'metrics': {'cvssMetricV31': [{'cvssData': {'baseSeverity': 'HIGH'}}]},
+            'configurations': [{'nodes': [{'operator': 'OR', 'cpeMatch': [
+                {'vulnerable': True, 'criteria': 'cpe:2.3:a:f5:big-iq_adc:*:*:*:*:*:*:*:*', 'versionStartIncluding': '4.5.0', 'versionEndIncluding': '5.3.0'},
+            ]}]}],
+        }
+        self._seed(cve_v1)
+        self.assertEqual(self.client.get('/api/vendors/f5/versions').status_code, 400)
+        resp = self.client.get('/api/vendors/f5/versions?product=big-iq_adc')
+        self.assertEqual(resp.status_code, 200)
+        prof = resp.json()
+        self.assertEqual(prof['min_version'], '4.5.0')
+        self.assertEqual(prof['max_version'], '5.3.0')
+        self.assertEqual(prof['branches'], ['5.3', '4.5'])
+        self.assertEqual(prof['examples'], ['5.3.0', '4.5.0'])
+        self.assertEqual(prof['recent_cves'][0]['id'], 'CVE-2026-2001')
+        self.assertEqual(
+            web.version_profile_summary(prof),
+            'Observed versions: 4.5.0 – 5.3.0 · e.g. 5.3.0, 4.5.0',
+        )
+        self.assertEqual(
+            web.version_profile_summary({'sampled_cves': 3, 'examples': [], 'raw_samples': ['1.x all']}),
+            'No numeric versions yet (3 advisories) · seen: 1.x all',
+        )
+
 
 if __name__ == '__main__':
     unittest.main()
