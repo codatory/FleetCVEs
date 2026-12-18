@@ -228,7 +228,14 @@ async def run_sync(force: bool = False) -> None:
 
     def progress(*args):
         global sync_state
-        if len(args) >= 3:
+        if args and args[0] == 'csaf':
+            _, name, fetched, total, ingested, failed = args
+            if total is None:
+                sync_state = f'Syncing CSAF ({name}) · discovering index…'
+            else:
+                suffix = f' · {failed:,} failed' if failed else ''
+                sync_state = f'Syncing CSAF ({name}) · {fetched:,}/{total:,} fetched · {ingested:,} new or updated{suffix}'
+        elif len(args) >= 3:
             total, index, count = args[:3]
             sync_state = f'Syncing NVD advisories · {index:,}/{count:,} in current window · {total:,} processed this run'
         elif len(args) == 2:
@@ -479,7 +486,7 @@ def show_csaf_detail(cve_id):
         ui.label('No CSAF documents are linked to this advisory.').classes('text-sm')
         return
     for doc in documents:
-        with ui.column().classes('ml-1 gap-1 border-l pl-3'):
+        with ui.column().classes('ml-1 gap-1.5 border-l pl-3'):
             ui.label(doc.get('title') or doc['tracking_id']).classes('text-sm font-medium')
             meta = f"{doc.get('publisher') or '—'} · {doc['tracking_id']}"
             if doc.get('status'):
@@ -489,29 +496,65 @@ def show_csaf_detail(cve_id):
             if doc.get('severity'):
                 dates += f" · {doc['severity']}"
             ui.label(dates).classes('text-xs text-gray-600')
-            for status, info in (doc.get('product_status') or {}).items():
-                sample = ', '.join(info.get('sample') or [])
-                ui.label(f"{status}: {info.get('count', 0)}" + (f" · {sample}" if sample else '')).classes('text-xs break-all')
-            for remediation in doc.get('remediations') or []:
-                text = remediation.get('category') or 'Remediation'
-                if remediation.get('fixed_version'):
-                    text += f" · fixed in {remediation['fixed_version']}"
-                url = remediation.get('url')
-                if url:
-                    ui.link(text, url, new_tab=True).classes('text-xs break-all')
-                else:
-                    ui.label(text).classes('text-xs')
-            for url in doc.get('references') or []:
-                ui.link(url, url, new_tab=True).classes('text-xs break-all')
+            shown_text: set[str] = set()
+            for threat in doc.get('threats') or []:
+                details = (threat.get('details') or '').strip()
+                if not details:
+                    continue
+                shown_text.add(' '.join(details.split()).casefold())
+                label = (threat.get('category') or 'Threat').replace('_', ' ').capitalize()
+                with ui.column().classes('w-full bg-blue-50 rounded px-2 py-1 gap-0.5'):
+                    ui.label(label).classes('text-xs font-semibold text-blue-900')
+                    ui.label(details).classes('text-xs text-blue-950 whitespace-pre-wrap')
+            for note in doc.get('notes') or []:
+                text = (note.get('text') or '').strip()
+                if not text:
+                    continue
+                norm = ' '.join(text.split()).casefold()
+                if norm in shown_text:
+                    continue
+                shown_text.add(norm)
+                heading = note.get('title') or (note.get('category') or 'Note').replace('_', ' ').capitalize()
+                ui.label(heading).classes('text-xs font-semibold mt-1')
+                ui.label(text).classes('text-xs text-gray-800 whitespace-pre-wrap')
+            statuses = doc.get('product_status') or {}
+            if statuses:
+                ui.label('Product status').classes('text-xs font-semibold mt-1')
+                for status, info in statuses.items():
+                    sample = info.get('sample') or []
+                    count = info.get('count', 0)
+                    extra = f' (+{count - len(sample)} more)' if count > len(sample) else ''
+                    label = status.replace('_', ' ')
+                    line = f"{label}: {count}" + (f" · {', '.join(sample)}{extra}" if sample else '')
+                    ui.label(line).classes('text-xs break-words')
+            remediations = doc.get('remediations') or []
+            if remediations:
+                ui.label('Remediations').classes('text-xs font-semibold mt-1')
+                for remediation in remediations:
+                    text = (remediation.get('category') or 'Remediation').replace('_', ' ')
+                    if remediation.get('fixed_version'):
+                        text += f" · fixed in {remediation['fixed_version']}"
+                    url = remediation.get('url')
+                    if url:
+                        ui.link(text, url, new_tab=True).classes('text-xs font-medium break-all')
+                    else:
+                        ui.label(text).classes('text-xs font-medium')
+                    if remediation.get('details'):
+                        ui.label(remediation['details']).classes('text-xs text-gray-800 whitespace-pre-wrap ml-2')
+            refs = doc.get('references') or []
+            if refs:
+                ui.label('References').classes('text-xs font-semibold mt-1')
+                for url in refs:
+                    ui.link(url, url, new_tab=True).classes('text-xs break-all')
 
 
 def load_detail(expansion, cve_id, sources):
     expansion.clear()
     with expansion:
-        if 'nvd' in sources:
-            show_nvd_detail(cve_id)
         if 'csaf' in sources:
             show_csaf_detail(cve_id)
+        if 'nvd' in sources:
+            show_nvd_detail(cve_id)
 
 
 
@@ -984,6 +1027,8 @@ def index():
                     if state_filter == 'inbox' and item.get('products') and not item.get('rule_ids') and item.get('disposition') != 'verified'
                 ]
                 uncovered_map = store.uncovered_by_cve(inbox_ids, active_rules, monitored_set) if inbox_ids else {}
+                csaf_ids = [item['id'] for item in items if 'csaf' in (item.get('sources') or '')]
+                impact_map = store.csaf_impacts_by_cve(csaf_ids) if csaf_ids else {}
                 with ui.row().classes('w-full items-center gap-2 flex-wrap'):
                     ui.label(f"{total:,} {'advisory' if total == 1 else 'advisories'}").classes('font-medium')
                     if scope.value == 'covered' and monitored:
@@ -1023,6 +1068,10 @@ def index():
                                 ui.badge('Changed since review', color='orange')
                         ui.label(product_summary(item.get('products'))).classes('text-sm font-medium')
                         ui.label(item.get('description') or 'No English description supplied by NVD.').classes('text-sm line-clamp-2')
+                        for entry in impact_map.get(item['id']) or ():
+                            who = ' · '.join(p for p in (entry.get('publisher'), entry.get('tracking_id')) if p)
+                            prefix = f'{who} impact: ' if who else 'Vendor impact: '
+                            ui.label(prefix + entry['impact']).classes('text-xs text-blue-900 bg-blue-50 rounded px-2 py-1 line-clamp-2')
                         if item.get('rule_ids'):
                             try:
                                 parsed_rids = json.loads(item['rule_ids'])

@@ -149,6 +149,27 @@ class WebApiTest(unittest.TestCase):
         asyncio.run(run())
         self.assertEqual(calls, [False, True])
 
+    def test_csaf_progress_updates_sync_state_with_provider_and_totals(self):
+        seen_states = []
+
+        async def run():
+            def fake_sync(force, progress):
+                progress('csaf', 'F5', 0, None, 0, 0)
+                seen_states.append(web.sync_state)
+                progress('csaf', 'F5', 25, 5600, 24, 1)
+                seen_states.append(web.sync_state)
+                return [{'source': 'csaf', 'name': 'F5', 'count': 24, 'failed': 1, 'error': '1 document(s) failed'}]
+
+            with patch.object(app, 'sync_all', side_effect=fake_sync):
+                await web.run_sync(force=True)
+                await web._sync_task
+
+        asyncio.run(run())
+        self.assertEqual(seen_states, [
+            'Syncing CSAF (F5) · discovering index…',
+            'Syncing CSAF (F5) · 25/5,600 fetched · 24 new or updated · 1 failed',
+        ])
+
     def test_available_rule_products_hides_only_enabled_not_deployed_exclusions(self):
         pairs = [
             {'vendor': 'f5', 'product': 'nginx_plus'},

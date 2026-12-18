@@ -29,10 +29,13 @@ from rules import (
     _vulnerable_matches,
     evaluate,
     evaluate_csaf,
+    evaluate_csaf_documents,
+    nvd_unmonitored_only,
     parse_deployed_versions,
     pattern_matches,
     product_matches_rule,
     product_patterns,
+    uncovered_csaf_documents,
     uncovered_products,
 )
 
@@ -364,6 +367,20 @@ def _monitored(db: sqlite3.Connection) -> set[str]:
     return {row['vendor'].casefold() for row in db.execute('SELECT vendor FROM coverage')}
 
 
+def _linked_csaf_documents(db: sqlite3.Connection, ident: str) -> list[dict[str, Any]]:
+    """Return parsed non-superseded CSAF documents linked to an advisory."""
+    documents: list[dict[str, Any]] = []
+    for (doc_raw,) in db.execute(
+            '''SELECT d.raw FROM csaf_documents d
+               JOIN csaf_document_cves l ON l.doc_id = d.id
+               WHERE l.cve_id=? AND d.raw IS NOT NULL AND (d.status IS NULL OR d.status != 'superseded')''',
+            (ident,)):
+        parsed = _load_raw(doc_raw)
+        if isinstance(parsed, dict):
+            documents.append(parsed)
+    return documents
+
+
 def _evaluate(
     db: sqlite3.Connection,
     ident: str,
@@ -373,9 +390,10 @@ def _evaluate(
 ) -> tuple[list[int], str] | None:
     """Dispatch automatic filing on the stored record's shape.
 
-    CSAF records use the CSAF engine. NVD configurations remain authoritative for
-    merged records; only an NVD record without configurations falls back to linked
-    CSAF evidence, and then only when every non-superseded document agrees.
+    CSAF records use the CSAF engine. NVD configurations remain authoritative when NVD
+    mentions any monitored vendor (or has malformed/negated configs). When NVD has no
+    configurations — or only mentions unmonitored vendors — fall back to non-superseded
+    linked CSAF documents so monitored CSAF products can still auto-file.
     """
     monitored_set = _monitored(db) if monitored is None else monitored
     document = _load_raw(raw)
@@ -384,21 +402,11 @@ def _evaluate(
     if not isinstance(document, dict):
         return None
     result = evaluate(document, rules, monitored_set)
-    if result is None and not document.get('configurations'):
-        documents = []
-        for (doc_raw,) in db.execute(
-                '''SELECT d.raw FROM csaf_documents d
-                   JOIN csaf_document_cves l ON l.doc_id = d.id
-                   WHERE l.cve_id=? AND d.raw IS NOT NULL AND (d.status IS NULL OR d.status != 'superseded')''',
-                (ident,)):
-            parsed = _load_raw(doc_raw)
-            if isinstance(parsed, dict):
-                documents.append(parsed)
-        results = [evaluate_csaf(item, rules, monitored_set) for item in documents]
-        if results and all(item is not None for item in results):
-            ids = sorted({rule_id for item in results if item is not None for rule_id in item[0]})
-            reason = '; '.join(dict.fromkeys(part for item in results if item is not None for part in item[1].split('; ')))
-            return ids, reason
+    if result is None:
+        unmonitored_nvd = nvd_unmonitored_only(document, monitored_set)
+        if not document.get('configurations') or unmonitored_nvd is not None:
+            documents = _linked_csaf_documents(db, ident)
+            return evaluate_csaf_documents(documents, rules, monitored_set, extra_unmonitored=unmonitored_nvd)
     return result
 
 
@@ -694,6 +702,7 @@ def sync_csaf_provider(provider, on_progress=None):
     """
     with _sync_lock:
         base_url = provider['base_url']
+        provider_name = provider.get('name') or base_url
         configured_host = urlsplit(base_url).hostname
         csaf.validate_url(base_url, allow_private_host=configured_host)
         with database() as db:
@@ -704,47 +713,63 @@ def sync_csaf_provider(provider, on_progress=None):
         max_seen = None
         fetched = ingested = failed = transient_failed = 0
         indexed = False
+        log.info('CSAF %s: discovering index at %s', provider_name, base_url)
+        if on_progress:
+            on_progress('csaf', provider_name, 0, None, 0, 0)
+        due_urls: list[str] = []
+        total_entries = 0
         for feed_root in csaf.provider_channels(base_url):
             entries = csaf.discover_entries(feed_root, allow_private_host=configured_host)
             if not entries:
                 continue
             indexed = True
+            total_entries += len(entries)
             for timestamp, path in entries:
                 parsed = csaf.parse_timestamp(timestamp)
                 if parsed and (max_seen is None or parsed > max_seen):
                     max_seen = parsed
                 if cutoff is None or parsed is None or parsed > cutoff:
-                    url = urljoin(feed_root, path)
-                    fetched += 1
-                    try:
-                        csaf.validate_url(url, allow_private_host=configured_host)
-                        document = csaf.parse_document(csaf.fetch(url, allow_private_host=configured_host))
-                        if document is None:
-                            failed += 1
-                            continue
-                        if ingest_csaf_document(document, provider, url):
-                            ingested += 1
-                    except HTTPError as exc:
-                        failed += 1
-                        if exc.code == 429 or exc.code >= 500:
-                            transient_failed += 1
-                        log.warning('CSAF document %s failed: %s', url, exc)
-                        exc.close()
-                    except (OSError, http.client.HTTPException) as exc:
-                        failed += 1
-                        transient_failed += 1
-                        log.warning('CSAF document %s failed: %s', url, exc)
-                    except Exception as exc:
-                        failed += 1
-                        log.warning('CSAF document %s failed: %s', url, exc)
-                    if on_progress:
-                        on_progress(fetched, ingested)
+                    due_urls.append(urljoin(feed_root, path))
         if not indexed:
             message = f'No usable CSAF index (changes.csv, index.txt, or index.xml) at {base_url}'
             with database() as db:
                 db.execute('UPDATE csaf_providers SET last_sync_at=?, last_error=? WHERE id=?',
                            (now(), message, provider['id']))
             raise ValueError(message)
+        total_due = len(due_urls)
+        log.info('CSAF %s: %s/%s document(s) due', provider_name, total_due, total_entries)
+        if on_progress:
+            on_progress('csaf', provider_name, 0, total_due, 0, 0)
+        last_log = time.monotonic()
+        for url in due_urls:
+            fetched += 1
+            try:
+                csaf.validate_url(url, allow_private_host=configured_host)
+                document = csaf.parse_document(csaf.fetch(url, allow_private_host=configured_host))
+                if document is None:
+                    failed += 1
+                elif ingest_csaf_document(document, provider, url):
+                    ingested += 1
+            except HTTPError as exc:
+                failed += 1
+                if exc.code == 429 or exc.code >= 500:
+                    transient_failed += 1
+                log.warning('CSAF document %s failed: %s', url, exc)
+                exc.close()
+            except (OSError, http.client.HTTPException) as exc:
+                failed += 1
+                transient_failed += 1
+                log.warning('CSAF document %s failed: %s', url, exc)
+            except Exception as exc:
+                failed += 1
+                log.warning('CSAF document %s failed: %s', url, exc)
+            if on_progress:
+                on_progress('csaf', provider_name, fetched, total_due, ingested, failed)
+            elapsed = time.monotonic() - last_log
+            if fetched % 25 == 0 or fetched == total_due or elapsed >= 30.0:
+                log.info('CSAF %s: %s/%s fetched (%s new or updated, %s failed)',
+                         provider_name, fetched, total_due, ingested, failed)
+                last_log = time.monotonic()
         new_checkpoint = (max_seen.isoformat(timespec='milliseconds').replace('+00:00', 'Z')
                           if max_seen else existing_checkpoint)
         with database() as db:
@@ -761,6 +786,8 @@ def sync_csaf_provider(provider, on_progress=None):
             else:
                 db.execute('UPDATE csaf_providers SET last_sync_at=?, last_error=NULL, checkpoint=? WHERE id=?',
                            (now(), new_checkpoint, provider['id']))
+        log.info('CSAF %s sync complete (%s fetched, %s new or updated, %s failed)',
+                 provider_name, fetched, ingested, failed)
         return fetched, ingested, failed
 
 
@@ -1384,29 +1411,12 @@ def uncovered_by_cve(
                 result[ident] = None
                 continue
             uncovered = uncovered_products(doc, rules_list_active, monitored_set)
-            if uncovered is None and 'document' not in doc and not doc.get('configurations'):
-                csaf_uncovered: list[str] = []
-                seen: set[str] = set()
-                has_csaf = False
-                for (doc_raw,) in db.execute(
-                        '''SELECT d.raw FROM csaf_documents d
-                           JOIN csaf_document_cves l ON l.doc_id = d.id
-                           WHERE l.cve_id=? AND d.raw IS NOT NULL AND (d.status IS NULL OR d.status != 'superseded')''',
-                        (ident,)):
-                    parsed = _load_raw(doc_raw)
-                    if not isinstance(parsed, dict):
-                        continue
-                    has_csaf = True
-                    items = uncovered_products(parsed, rules_list_active, monitored_set)
-                    if items is None:
-                        csaf_uncovered = []
-                        has_csaf = False
-                        break
-                    for label in items:
-                        if label.casefold() not in seen:
-                            seen.add(label.casefold())
-                            csaf_uncovered.append(label)
-                uncovered = csaf_uncovered if has_csaf else None
+            if 'document' not in doc:
+                unmonitored_nvd = nvd_unmonitored_only(doc, monitored_set)
+                if (uncovered is None and not doc.get('configurations')) or (uncovered != [] and unmonitored_nvd is not None):
+                    documents = _linked_csaf_documents(db, ident)
+                    if documents:
+                        uncovered = uncovered_csaf_documents(documents, rules_list_active, monitored_set)
             result[ident] = uncovered
     return result
 
@@ -1430,11 +1440,48 @@ def csaf_details(cve_id: str) -> list[dict[str, Any]]:
             'publisher': row['publisher'], 'initial_release': row['initial_release'],
             'current_release': row['current_release'], 'severity': row['severity'], 'url': row['url'],
             'synced_at': row['synced_at'], 'cve_ids': linked_cves,
+            'impact': csaf.document_impact(document, cve_id=cve_id),
+            'notes': csaf.document_notes(document, cve_id=cve_id),
+            'threats': csaf.document_threats(document, cve_id=cve_id),
             'references': csaf.document_references(document),
-            'product_status': csaf.document_product_status(document),
-            'remediations': csaf.document_remediations(document),
+            'product_status': csaf.document_product_status(document, cve_id=cve_id),
+            'remediations': csaf.document_remediations(document, cve_id=cve_id),
         })
     return documents
+
+
+def csaf_impacts_by_cve(cve_ids: list[str]) -> dict[str, list[dict[str, str]]]:
+    """Return deduplicated vendor impact summaries per advisory ID in one batched SQLite query."""
+    if not cve_ids:
+        return {}
+    result: dict[str, list[dict[str, str]]] = {}
+    placeholders = ','.join('?' for _ in cve_ids)
+    with database() as db:
+        for row in db.execute(
+                f'''SELECT l.cve_id, d.tracking_id, d.publisher, d.raw
+                    FROM csaf_document_cves l
+                    JOIN csaf_documents d ON d.id = l.doc_id
+                    WHERE l.cve_id IN ({placeholders})
+                      AND d.raw IS NOT NULL
+                      AND (d.status IS NULL OR d.status != 'superseded')
+                    ORDER BY d.current_release DESC''',  # noqa: S608
+                cve_ids):
+            parsed = _load_raw(row['raw'])
+            if not isinstance(parsed, dict):
+                continue
+            impact = csaf.document_impact(parsed, cve_id=row['cve_id'])
+            if not impact:
+                continue
+            entries = result.setdefault(row['cve_id'], [])
+            norm = ' '.join(impact.split()).casefold()
+            if any(' '.join(item['impact'].split()).casefold() == norm for item in entries):
+                continue
+            entries.append({
+                'publisher': row['publisher'] or '',
+                'tracking_id': row['tracking_id'] or '',
+                'impact': impact,
+            })
+    return result
 
 
 def compact_database(drop_legacy: bool = False) -> tuple[int, int]:

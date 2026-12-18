@@ -624,6 +624,152 @@ class CsafTest(unittest.TestCase):
         app.initialize()
         self.assertEqual(len(app.csaf_details('RHSA-2026:0001')), 1)
 
+    def test_unmonitored_only_nvd_falls_back_to_csaf_for_filing_and_uncovered_products(self):
+        provider = self.add_provider(name='F5')
+        app.add_coverage('f5')
+        nvd_third_party = {
+            'id': 'CVE-2023-4236',
+            'lastModified': '2026-01-02T00:00:00.000Z',
+            'published': '2023-09-20T13:15:12.313Z',
+            'descriptions': [{'lang': 'en', 'value': 'BIND vulnerability'}],
+            'metrics': {'cvssMetricV31': [{'cvssData': {'baseSeverity': 'HIGH'}}]},
+            'configurations': [{'nodes': [{'operator': 'OR', 'cpeMatch': [
+                {'vulnerable': True, 'criteria': 'cpe:2.3:a:isc:bind:9.18.0:*:*:*:*:*:*:*'},
+                {'vulnerable': True, 'criteria': 'cpe:2.3:o:debian:debian_linux:11.0:*:*:*:*:*:*:*'},
+            ]}]}],
+        }
+        with patch.object(app, 'request', return_value={'vulnerabilities': [{'cve': nvd_third_party}], 'totalResults': 1}):
+            app.sync_advisories()
+        f5_doc = csaf_document(tracking_id='K000137038', cve='CVE-2023-4236', known_affected=('Traffix SDC',))
+        f5_doc['product_tree'] = {'branches': [
+            {'category': 'product_name', 'name': 'Traffix SDC',
+             'product': {'name': 'Traffix SDC', 'product_id': 'traffix-sdc',
+                         'product_identification_helper': {'cpe': 'cpe:2.3:a:f5:traffix_sdc:*:*:*:*:*:*:*:*'}}},
+        ]}
+        app.ingest_csaf_document(f5_doc, provider, FEED + 'K000137038.json')
+        # Before excluding f5/traffix_sdc, advisory stays in Inbox and shows the monitored CSAF product as uncovered.
+        self.assertEqual(app.advisory_count(state='inbox', scope='covered'), 1)
+        self.assertEqual(app.uncovered_by_cve(['CVE-2023-4236']), {'CVE-2023-4236': ['f5/traffix_sdc']})
+        # Adding an exclusion for f5/traffix_sdc auto-files the merged CVE and notes unmonitored NVD vendors.
+        app.add_rule('exclude', 'f5', 'traffix_sdc', reason='Not deployed')
+        self.assertEqual(app.advisory_count(state='inbox', scope='covered'), 0)
+        self.assertEqual(app.advisory_count(state='auto_archived', scope='covered'), 1)
+        archived = app.advisories(state='auto_archived', scope='covered')[0]
+        self.assertIn('f5/traffix_sdc', archived['reason'])
+        self.assertIn('unmonitored vendor(s) not evaluated: isc, debian', archived['reason'])
+        # A second CSAF document mentioning only an unmonitored vendor does not block auto-filing.
+        rh_provider = self.add_provider('https://redhat.test/feed/', name='Red Hat')
+        rh_doc = csaf_document(tracking_id='RHSA-2023:9999', cve='CVE-2023-4236', known_affected=('RHEL',))
+        rh_doc['product_tree'] = {'branches': [
+            {'category': 'product_name', 'name': 'RHEL',
+             'product': {'name': 'RHEL', 'product_id': 'rhel',
+                         'product_identification_helper': {'cpe': 'cpe:2.3:o:redhat:enterprise_linux:9:*:*:*:*:*:*:*'}}},
+        ]}
+        app.ingest_csaf_document(rh_doc, rh_provider, 'https://redhat.test/feed/rhsa.json')
+        self.assertEqual(app.advisory_count(state='auto_archived', scope='covered'), 1)
+        # Removing coverage reopens it because NVD vendors are no longer unmonitored.
+        app.remove_coverage('f5')
+        self.assertEqual(app.advisory_count(state='inbox', scope='all'), 1)
+        self.assertEqual(app.advisory_count(state='auto_archived', scope='all'), 0)
+
+    def test_sync_csaf_provider_logs_progress_and_reports_totals(self):
+        provider = self.add_provider(name='F5')
+        changes = changes_csv([
+            ('2026-01-02T00:00:00+00:00', 'a.json'),
+            ('2026-01-02T00:01:00+00:00', 'b.json'),
+        ])
+        docs = {
+            FEED + 'a.json': csaf_document(tracking_id='K1', cve='CVE-2026-0001'),
+            FEED + 'b.json': csaf_document(tracking_id='K2', cve='CVE-2026-0002'),
+        }
+        events = []
+        with patch.object(csaf, 'fetch', self.fake_fetch(changes=changes, documents=docs)), \
+                self.assertLogs('fleetcves', level='INFO') as captured:
+            result = app.sync_csaf_provider(provider, on_progress=lambda *a: events.append(a))
+        self.assertEqual(result, (2, 2, 0))
+        self.assertEqual(events, [
+            ('csaf', 'F5', 0, None, 0, 0),
+            ('csaf', 'F5', 0, 2, 0, 0),
+            ('csaf', 'F5', 1, 2, 1, 0),
+            ('csaf', 'F5', 2, 2, 2, 0),
+        ])
+        joined = '\n'.join(captured.output)
+        self.assertIn('CSAF F5: discovering index', joined)
+        self.assertIn('CSAF F5: 2/2 document(s) due', joined)
+        self.assertIn('CSAF F5: 2/2 fetched (2 new or updated, 0 failed)', joined)
+        self.assertIn('CSAF F5 sync complete (2 fetched, 2 new or updated, 0 failed)', joined)
+
+    def test_merged_f5_csaf_vers_ranges_auto_file_against_deployed_rule(self):
+        provider = self.add_provider(name='F5')
+        app.add_coverage('f5')
+        nvd_third_party = {
+            'id': 'CVE-2020-2756',
+            'lastModified': '2026-01-02T00:00:00.000Z',
+            'published': '2020-04-15T14:15:12.000Z',
+            'descriptions': [{'lang': 'en', 'value': 'Third-party library vuln'}],
+            'metrics': {'cvssMetricV31': [{'cvssData': {'baseSeverity': 'MEDIUM'}}]},
+            'configurations': [{'nodes': [{'operator': 'OR', 'cpeMatch': [
+                {'vulnerable': True, 'criteria': 'cpe:2.3:a:oracle:jdk:11.0.6:*:*:*:*:*:*:*'},
+            ]}]}],
+        }
+        with patch.object(app, 'request', return_value={'vulnerabilities': [{'cve': nvd_third_party}], 'totalResults': 1}):
+            app.sync_advisories()
+        f5_doc = csaf_document(tracking_id='K000134793', cve='CVE-2020-2756', known_affected=('aff-171', 'aff-175'))
+        f5_doc['product_tree'] = {'branches': [
+            {'category': 'product_name', 'name': 'BIG-IP (all modules)', 'branches': [
+                {'category': 'product_family', 'name': '17.x', 'branches': [
+                    {'category': 'product_version_range', 'name': 'vers:generic/>=17.0.0|<=17.1.3',
+                     'product': {'name': 'BIG-IP 17.0.0 - 17.1.3', 'product_id': 'aff-171',
+                                 'product_identification_helper': {'cpe': 'cpe:2.3:a:f5:big-ip:*:*:*:*:*:*:*:*'}}},
+                    {'category': 'product_version', 'name': '17.1.3.5',
+                     'product': {'name': 'BIG-IP 17.1.3.5', 'product_id': 'fix-171',
+                                 'product_identification_helper': {'cpe': 'cpe:2.3:a:f5:big-ip:*:*:*:*:*:*:*:*'}}},
+                    {'category': 'product_version_range', 'name': 'vers:generic/>=17.5.0|<=17.5.1',
+                     'product': {'name': 'BIG-IP 17.5.0 - 17.5.1', 'product_id': 'aff-175',
+                                 'product_identification_helper': {'cpe': 'cpe:2.3:a:f5:big-ip:*:*:*:*:*:*:*:*'}}},
+                    {'category': 'product_version', 'name': '17.5.1.9',
+                     'product': {'name': 'BIG-IP 17.5.1.9', 'product_id': 'fix-175',
+                                 'product_identification_helper': {'cpe': 'cpe:2.3:a:f5:big-ip:*:*:*:*:*:*:*:*'}}},
+                ]},
+            ]},
+        ]}
+        f5_doc['vulnerabilities'][0]['product_status'] = {
+            'known_affected': ['aff-171', 'aff-175'],
+            'fixed': ['fix-171', 'fix-175'],
+        }
+        app.ingest_csaf_document(f5_doc, provider, FEED + 'K000134793.json')
+        # Deployed 17.1.3.4 is still vulnerable -> stays in Inbox.
+        rule_id = app.add_rule('deployed', 'f5', 'big-ip', minimum_version='17.1.3.4, 17.5.1.9', name='BIG-IP')
+        self.assertEqual(app.advisory_count(state='inbox', scope='covered'), 1)
+        # Upgrading deployed rule to 17.1.3.5, 17.5.1.9 auto-files the advisory.
+        app.update_rule(rule_id, 'deployed', 'f5', 'big-ip', '', '17.1.3.5, 17.5.1.9', '', 'BIG-IP')
+        self.assertEqual(app.advisory_count(state='inbox', scope='covered'), 0)
+        self.assertEqual(app.advisory_count(state='auto_archived', scope='covered'), 1)
+        archived = app.advisories(state='auto_archived', scope='covered')[0]
+        self.assertIn('fixed in 17.1.3.5', archived['reason'])
+        self.assertIn('fixed in 17.5.1.9', archived['reason'])
+        self.assertIn('unmonitored vendor(s) not evaluated: oracle', archived['reason'])
+
+    def test_csaf_details_and_impacts_by_cve_expose_vendor_impact_and_skip_superseded(self):
+        provider = self.add_provider(name='F5')
+        with patch.object(app, 'request', return_value={'vulnerabilities': [{'cve': nvd_cve('CVE-2022-3996')}], 'totalResults': 1}):
+            app.sync_advisories()
+        doc = csaf_document(tracking_id='K000130024', cve='CVE-2022-3996')
+        doc['document']['notes'].append({'category': 'general', 'title': 'Impact', 'text': 'There is no impact.'})
+        doc['vulnerabilities'][0]['threats'] = [{'category': 'impact', 'details': 'There is no impact.', 'product_ids': ['widget-pro']}]
+        doc['vulnerabilities'][0]['remediations'] = [{'category': 'workaround', 'details': 'Disable feature X.'}]
+        app.ingest_csaf_document(doc, provider, FEED + 'K000130024.json')
+        details = app.csaf_details('CVE-2022-3996')
+        self.assertEqual(details[0]['impact'], 'There is no impact.')
+        self.assertEqual(details[0]['threats'][0]['details'], 'There is no impact.')
+        self.assertEqual(details[0]['remediations'][0]['details'], 'Disable feature X.')
+        self.assertEqual(details[0]['product_status']['known_affected']['sample'], ['Widget Pro'])
+        impacts = app.csaf_impacts_by_cve(['CVE-2022-3996'])
+        self.assertEqual(impacts['CVE-2022-3996'][0]['impact'], 'There is no impact.')
+        with app.database() as db:
+            db.execute("UPDATE csaf_documents SET status='superseded' WHERE tracking_id='K000130024'")
+        self.assertEqual(app.csaf_impacts_by_cve(['CVE-2022-3996']), {})
+
 
 class CsafUnitTest(unittest.TestCase):
     def test_fetch_enforces_size_limit_and_retries_incomplete_read(self):
@@ -678,6 +824,48 @@ class CsafUnitTest(unittest.TestCase):
                'vulnerabilities': [{'remediations': [{'category': 'vendor_fix', 'fixedBuild': '2.0', 'url': 'https://vendor.test/fix'}]}]}
         self.assertEqual(csaf.document_references(doc), ['https://vendor.test/a'])
         self.assertEqual(csaf.document_remediations(doc)[0]['fixed_version'], '2.0')
+
+    def test_csaf_notes_threats_impact_remediation_details_and_product_names(self):
+        doc = {
+            'document': {
+                'tracking': {'id': 'K000130024', 'status': 'final', 'version': '1'},
+                'title': 'OpenSSL vulnerability CVE-2022-3996',
+                'publisher': {'name': 'F5, Inc.'},
+                'notes': [
+                    {'category': 'summary', 'title': 'Security Advisory Description', 'text': 'X.509 policy lock bug.'},
+                    {'category': 'general', 'title': 'Impact', 'text': 'There is no impact; F5 products are not affected.'},
+                ],
+            },
+            'product_tree': {'branches': [
+                {'category': 'product_version_range', 'name': 'vers:generic/all',
+                 'product': {'name': 'BIG-IP (all modules) All all', 'product_id': '1'}},
+                {'category': 'product_version_range', 'name': 'vers:generic/all',
+                 'product': {'name': 'F5OS-A All all', 'product_id': '2'}},
+            ]},
+            'vulnerabilities': [{
+                'cve': 'CVE-2022-3996',
+                'notes': [
+                    # Duplicate of document summary should be deduplicated.
+                    {'category': 'description', 'title': 'CVE description', 'text': 'X.509 policy lock bug.'},
+                ],
+                'threats': [
+                    {'category': 'impact', 'details': 'There is no impact; F5 products are not affected.', 'product_ids': ['1', '2']},
+                ],
+                'product_status': {'known_not_affected': ['1', '2']},
+                'remediations': [
+                    {'category': 'workaround', 'details': 'Restrict access to management interface.'},
+                ],
+            }],
+        }
+        self.assertEqual(csaf.document_impact(doc, cve_id='CVE-2022-3996'), 'There is no impact; F5 products are not affected.')
+        notes = csaf.document_notes(doc, cve_id='CVE-2022-3996')
+        self.assertEqual([n['title'] for n in notes], ['Security Advisory Description', 'Impact'])
+        threats = csaf.document_threats(doc, cve_id='CVE-2022-3996')
+        self.assertEqual(threats[0]['products'], ['BIG-IP (all modules) All all', 'F5OS-A All all'])
+        status = csaf.document_product_status(doc, cve_id='CVE-2022-3996')
+        self.assertEqual(status['known_not_affected'], {'count': 2, 'sample': ['BIG-IP (all modules) All all', 'F5OS-A All all']})
+        rems = csaf.document_remediations(doc, cve_id='CVE-2022-3996')
+        self.assertEqual(rems[0]['details'], 'Restrict access to management interface.')
 
 
 if __name__ == '__main__':

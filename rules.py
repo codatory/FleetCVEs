@@ -8,8 +8,11 @@ _NUMERIC = re.compile(r"[0-9]+(?:\.[0-9]+)*\Z")
 _DOUBLE_DOT = re.compile(r"([0-9]+(?:\.[0-9]+)*)\.\.[0-9]+(?:\.[0-9]+)*\.?\Z")
 _HYPHEN_VERSION = re.compile(r"([0-9]+\.[0-9]+(?:\.[0-9]+)*)-([A-Za-z0-9._+~-]+)\Z")
 _SUFFIX_LEAD_VERSION = re.compile(r"[vV]?([0-9]+(?:\.[0-9]+)*)")
+_VERS_URI = re.compile(r"vers:[A-Za-z][A-Za-z0-9+.-]*/(.+)\Z")
+_VERS_CONSTRAINT = re.compile(r"(>=|<=|>|<|=|!=)?(.+)\Z")
 _MAX_DEPTH = 64
 _VALID_KINDS = ('exclude', 'baseline', 'deployed')
+_Bounds = tuple[tuple[int, ...] | None, bool, tuple[int, ...] | None, bool]
 
 
 def product_patterns(product_spec: str | list[str] | None) -> list[str]:
@@ -474,13 +477,103 @@ def _purl_namespace_name(purl):
     return namespace, name
 
 
+def _bounds_exclude_deployed(bounds: _Bounds, deployed: list[tuple[int, ...]]) -> bool:
+    """Return True when every deployed version lies strictly outside bounds."""
+    lower, lower_exc, upper, upper_exc = bounds
+    for ver in deployed:
+        below = lower is not None and (
+            _compare(ver, lower) < 0 or (_compare(ver, lower) == 0 and lower_exc)
+        )
+        above = upper is not None and (
+            _compare(ver, upper) > 0 or (_compare(ver, upper) == 0 and upper_exc)
+        )
+        if not (below or above):
+            return False
+    return True
+
+
+def _bounds_below_baseline(bounds: _Bounds, branch: str, minimum: tuple[int, ...]) -> bool:
+    """Return True when bounds lie completely on branch and end strictly below minimum."""
+    lower, _, upper, upper_exc = bounds
+    if lower is None or upper is None or not _branch_contains(lower, branch) or not _branch_contains(upper, branch):
+        return False
+    comparison = _compare(upper, minimum)
+    return comparison < 0 or (comparison == 0 and upper_exc)
+
+
+def _bounds_below_cutoff(bounds: _Bounds, minimum: tuple[int, ...]) -> bool:
+    """Return True when bounds have an upper bound ending strictly below minimum."""
+    _, _, upper, upper_exc = bounds
+    if upper is None:
+        return False
+    comparison = _compare(upper, minimum)
+    return comparison < 0 or (comparison == 0 and upper_exc)
+
+
+def parse_vers_ranges(spec: str) -> list[_Bounds] | None:
+    """Parse a purl-spec vers:<scheme>/... URI into numeric (lower, lower_exc, upper, upper_exc) intervals.
+
+    Returns None for wildcards ('*', 'all'), negation ('!='), non-numeric versions, or malformed/inverted constraints.
+    """
+    if not isinstance(spec, str):
+        return None
+    hit = _VERS_URI.fullmatch(spec.strip())
+    if not hit:
+        return None
+    body = hit.group(1).strip()
+    if not body or body in ('*', 'all'):
+        return None
+    intervals: list[_Bounds] = []
+    pending_lower: tuple[tuple[int, ...], bool] | None = None
+    for token in body.split('|'):
+        token = token.strip()
+        if not token:
+            return None
+        parsed = _VERS_CONSTRAINT.fullmatch(token)
+        if not parsed:
+            return None
+        op = parsed.group(1) or '='
+        raw_ver = parsed.group(2).strip()
+        if op == '!=' or raw_ver in ('*', 'all'):
+            return None
+        ver = _advisory_version(raw_ver)
+        if ver is None:
+            return None
+        if op == '=':
+            if pending_lower is not None:
+                return None
+            intervals.append((ver, False, ver, False))
+        elif op in ('>=', '>'):
+            if pending_lower is not None:
+                return None
+            pending_lower = (ver, op == '>')
+        elif op in ('<=', '<'):
+            if pending_lower is not None:
+                lo, lo_exc = pending_lower
+                pending_lower = None
+                intervals.append((lo, lo_exc, ver, op == '<'))
+            else:
+                intervals.append((None, False, ver, op == '<'))
+    if pending_lower is not None:
+        intervals.append((pending_lower[0], pending_lower[1], None, False))
+    if not intervals:
+        return None
+    for lo, lo_exc, hi, hi_exc in intervals:
+        if lo is not None and hi is not None:
+            cmp_bounds = _compare(lo, hi)
+            if cmp_bounds > 0 or (cmp_bounds == 0 and (lo_exc or hi_exc)):
+                return None
+    return intervals
+
+
 def _csaf_nodes(document):
-    """Product tree nodes indexed by product_id and name, plus relationship component refs."""
+    """Product tree nodes indexed by product_id and name, plus relationship component refs and parent branch IDs."""
     by_name: dict[str, dict[str, Any]] = {}
     by_id: dict[str, dict[str, Any]] = {}
     rel_refs: dict[str, str] = {}
+    parent_by_id: dict[int, int | None] = {}
 
-    def register(node, product_obj=None):
+    def register(node, product_obj=None, parent_key=None):
         product = product_obj if isinstance(product_obj, dict) else (
             node.get('product') if isinstance(node.get('product'), dict) else {}
         )
@@ -490,15 +583,16 @@ def _csaf_nodes(document):
             by_id.setdefault(ident, node)
         if isinstance(name, str) and name:
             by_name.setdefault(name, node)
+        parent_by_id.setdefault(id(node), parent_key)
 
-    def visit(nodes, depth=0):
+    def visit(nodes, parent_key=None, depth=0):
         if depth > _MAX_DEPTH or not isinstance(nodes, list):
             return
         for node in nodes:
             if not isinstance(node, dict):
                 continue
-            register(node)
-            visit(node.get('branches'), depth + 1)
+            register(node, parent_key=parent_key)
+            visit(node.get('branches'), id(node), depth + 1)
 
     tree = document.get('product_tree')
     if isinstance(tree, dict):
@@ -518,7 +612,7 @@ def _csaf_nodes(document):
                     rel_refs.setdefault(rel_id, prod_ref)
     elif isinstance(tree, list):
         visit(tree)
-    return by_name, by_id, rel_refs
+    return by_name, by_id, rel_refs, parent_by_id
 
 
 def _csaf_identification(node, by_id=None, rel_refs=None):
@@ -575,17 +669,113 @@ def _csaf_vuln_remediation_fixes(vulnerability):
     return fixes
 
 
+def _csaf_node_raw_ranges(node: dict[str, Any]) -> list[_Bounds] | None:
+    """Extract raw numeric version interval(s) from a CSAF product_version_range or product_version node."""
+    category = node.get('category')
+    name = node.get('name')
+    if not isinstance(name, str) or not name.strip():
+        return None
+    if category == 'product_version_range':
+        return parse_vers_ranges(name)
+    if category == 'product_version':
+        ver = _advisory_version(name)
+        if ver is not None:
+            return [(ver, False, ver, False)]
+    return None
+
+
+def _csaf_vuln_status_fixes(
+    vulnerability: dict[str, Any],
+    by_name: dict[str, dict[str, Any]],
+    by_id: dict[str, dict[str, Any]],
+    rel_refs: dict[str, str],
+    parent_by_id: dict[int, int | None],
+) -> dict[tuple[int, str, str], list[tuple[tuple[int, ...] | None, tuple[int, ...] | None]]]:
+    """Index product_status.fixed sibling version nodes by (parent_branch_id, vendor_cf, product_cf).
+
+    Each entry stores (exact_numeric_or_None, leading_numeric_or_None) so non-numeric hotfix
+    labels (e.g. '1.5.4-HR1') prevent unsafe point-release refinement of an inclusive upper bound.
+    """
+    status = vulnerability.get('product_status')
+    if not isinstance(status, dict):
+        return {}
+    fixes: dict[tuple[int, str, str], list[tuple[tuple[int, ...] | None, tuple[int, ...] | None]]] = {}
+    for ref in _csaf_values(status.get('fixed')):
+        node = _csaf_resolve(ref, by_name, by_id)
+        if node is None:
+            continue
+        parent_key = parent_by_id.get(id(node))
+        if parent_key is None:
+            continue
+        ident = _csaf_identification(node, by_id, rel_refs)
+        if not ident:
+            continue
+        raw_name = node.get('name')
+        if node.get('category') != 'product_version' or not isinstance(raw_name, str) or not raw_name.strip():
+            continue
+        exact = _advisory_version(raw_name)
+        if exact is not None:
+            lead: tuple[int, ...] | None = exact
+        else:
+            lead_hit = _SUFFIX_LEAD_VERSION.match(raw_name.strip())
+            lead = _version(lead_hit.group(1)) if lead_hit else None
+        key = (parent_key, ident[0].casefold(), ident[1].casefold())
+        fixes.setdefault(key, []).append((exact, lead))
+    return fixes
+
+
+def _refine_csaf_bounds(
+    bounds: _Bounds,
+    sibling_fixes: list[tuple[tuple[int, ...] | None, tuple[int, ...] | None]],
+) -> tuple[_Bounds, tuple[int, ...] | None]:
+    """Conservatively widen inclusive CSAF upper bounds (<=U) to cover U.* unless a sibling fixed node refines it.
+
+    Vendors such as F5 write '<=17.5.1' (or exact '17.1.0') for an entire maintenance line while
+    recording the point-release fix (e.g. '17.5.1.9' or '17.1.0.3') as a sibling product_status.fixed
+    node. Without an unambiguous numeric sibling fix strictly extending U (and with no non-numeric
+    sibling fix under U such as '1.5.4-HR1'), '<=U' widens to '< next(U)' so U.* stays in the Inbox.
+    """
+    lo, lo_exc, hi, hi_exc = bounds
+    if hi is None or hi_exc:
+        return bounds, None
+    has_non_numeric_under_hi = any(
+        exact is None and lead is not None and len(lead) >= len(hi) and lead[:len(hi)] == hi
+        for exact, lead in sibling_fixes
+    )
+    numeric_under_hi = {
+        exact for exact, _ in sibling_fixes
+        if exact is not None and len(exact) > len(hi) and exact[:len(hi)] == hi
+    }
+    if not has_non_numeric_under_hi and len(numeric_under_hi) == 1:
+        fix_ver = next(iter(numeric_under_hi))
+        return (lo, lo_exc, fix_ver, True), fix_ver
+    widened_hi = hi[:-1] + (hi[-1] + 1,)
+    return (lo, lo_exc, widened_hi, True), None
+
+
+def _csaf_bounds_text(bounds: _Bounds, refined_fix: tuple[int, ...] | None) -> str:
+    lo, lo_exc, hi, hi_exc = bounds
+    lo_str = (('>' if lo_exc else '≥') + '.'.join(map(str, lo))) if lo is not None else 'branch start'
+    hi_str = (('<' if hi_exc else '≤') + '.'.join(map(str, hi))) if hi is not None else 'unbounded'
+    text = f'{lo_str} through {hi_str}'
+    if refined_fix is not None:
+        text += f" (fixed in {'.'.join(map(str, refined_fix))})"
+    return text
+
+
 def _csaf_affected_products(document):
-    """Potentially affected products as {vendor, product, fixed} entries.
+    """Potentially affected products as {vendor, product, fixed, bounds, range_text} entries.
 
     vendor/product are None when no rule-matchable identification exists or a vulnerability
     lacks clear affected-product mapping (the advisory then cannot be auto-filed). fixed is
-    the single unambiguous numeric vendor_fix version tuple for that vulnerability/product,
-    or None when fixed-version inference is not safe.
+    the single unambiguous numeric vendor_fix remediation version tuple for that
+    vulnerability/product, or None. bounds is a conservatively widened/refined (lower,
+    lower_exc, upper, upper_exc) tuple parsed from a CSAF vers: product_version_range or
+    product_version branch node, or None when no safe numeric range can be derived.
     """
     if not isinstance(document, dict):
         return []
-    by_name, by_id, rel_refs = _csaf_nodes(document)
+    by_name, by_id, rel_refs, parent_by_id = _csaf_nodes(document)
     if not by_name and not by_id:
         return []
     vulnerabilities = document.get('vulnerabilities')
@@ -593,11 +783,17 @@ def _csaf_affected_products(document):
         return []
     entries, seen = [], set()
 
-    def add(vendor, product, fixed):
-        key = (vendor, product, fixed)
+    def add(vendor, product, fixed, bounds=None, range_text=None):
+        key = (vendor, product, fixed, bounds)
         if key not in seen:
             seen.add(key)
-            entries.append({'vendor': vendor, 'product': product, 'fixed': fixed})
+            entries.append({
+                'vendor': vendor,
+                'product': product,
+                'fixed': fixed,
+                'bounds': bounds,
+                'range_text': range_text,
+            })
 
     for vulnerability in vulnerabilities:
         if not isinstance(vulnerability, dict):
@@ -608,17 +804,18 @@ def _csaf_affected_products(document):
             add(None, None, None)
             continue
         fixes = _csaf_vuln_remediation_fixes(vulnerability)
+        status_fixes = _csaf_vuln_status_fixes(vulnerability, by_name, by_id, rel_refs, parent_by_id)
         affected_refs = []
         for status_key in ('known_affected', 'first_affected', 'last_affected'):
             for name in _csaf_values(status.get(status_key)):
                 affected_refs.append((name, True))
         for name in _csaf_values(status.get('under_investigation')):
-            # Under investigation products can never be auto-filed by fixed-version inference.
+            # Under investigation products can never be auto-filed by version inference.
             affected_refs.append((name, False))
         if not affected_refs:
             add(None, None, None)
             continue
-        for name, allow_fix_inference in affected_refs:
+        for name, allow_version_inference in affected_refs:
             node = _csaf_resolve(name, by_name, by_id)
             if node is None:
                 add(None, None, None)
@@ -628,7 +825,8 @@ def _csaf_affected_products(document):
             product_obj = node.get('product') if isinstance(node.get('product'), dict) else {}
             product_id = product_obj.get('product_id') or node.get('product_id')
             fixed = None
-            if allow_fix_inference:
+            raw_ranges: list[_Bounds] | None = None
+            if allow_version_inference:
                 versions = set()
                 if name in fixes:
                     versions.update(fixes[name])
@@ -636,7 +834,18 @@ def _csaf_affected_products(document):
                     versions.update(fixes[product_id])
                 if len(versions) == 1 and None not in versions:
                     fixed = next(iter(versions))
-            add(vendor, product, fixed)
+                raw_ranges = _csaf_node_raw_ranges(node)
+            if raw_ranges and vendor and product:
+                parent_key = parent_by_id.get(id(node))
+                siblings = (
+                    status_fixes.get((parent_key, vendor.casefold(), product.casefold()), [])
+                    if parent_key is not None else []
+                )
+                for raw_bounds in raw_ranges:
+                    refined, refined_fix = _refine_csaf_bounds(raw_bounds, siblings)
+                    add(vendor, product, fixed, refined, _csaf_bounds_text(refined, refined_fix))
+            else:
+                add(vendor, product, fixed)
     return entries
 
 
@@ -644,9 +853,10 @@ def _cover_csaf_entry(
     vendor: str,
     product: str,
     fixed: tuple[int, ...] | None,
+    bounds: _Bounds | None,
     rules: list[dict[str, Any]],
-) -> tuple[dict[str, Any], int] | None:
-    """Return the first enabled rule and numeric ID covering one affected CSAF entry."""
+) -> tuple[dict[str, Any], int, str] | None:
+    """Return (rule, rule_id, via) for the first enabled rule covering one affected CSAF entry."""
     for rule in rules:
         if not rule.get('enabled', True) or rule.get('kind') not in _VALID_KINDS:
             continue
@@ -658,23 +868,145 @@ def _cover_csaf_entry(
             continue
         if rule['kind'] == 'deployed':
             deployed = parse_deployed_versions(rule.get('minimum_version'))
-            if fixed is None or not deployed or any(_compare(ver, fixed) < 0 for ver in deployed):
+            if not deployed:
                 continue
-            return rule, rule_id
+            if fixed is not None and all(_compare(ver, fixed) >= 0 for ver in deployed):
+                return rule, rule_id, 'fixed'
+            if bounds is not None and _bounds_exclude_deployed(bounds, deployed):
+                return rule, rule_id, 'bounds'
+            continue
         minimum = _version(rule.get('minimum_version')) if rule.get('minimum_version') else None
         if rule['kind'] == 'baseline':
-            if (fixed is None or minimum is None
-                    or not _branch_contains(minimum, rule.get('branch'))
-                    or not _branch_contains(fixed, rule.get('branch'))
-                    or _compare(fixed, minimum) > 0):
+            branch = rule.get('branch') or ''
+            if minimum is None or not _branch_contains(minimum, branch):
                 continue
-            return rule, rule_id
+            if fixed is not None and _branch_contains(fixed, branch) and _compare(fixed, minimum) <= 0:
+                return rule, rule_id, 'fixed'
+            if bounds is not None and _bounds_below_baseline(bounds, branch, minimum):
+                return rule, rule_id, 'bounds'
+            continue
         if rule.get('minimum_version'):
-            if fixed is None or minimum is None or _compare(fixed, minimum) > 0:
+            if minimum is None:
                 continue
-            return rule, rule_id
-        return rule, rule_id
+            if fixed is not None and _compare(fixed, minimum) <= 0:
+                return rule, rule_id, 'fixed'
+            if bounds is not None and _bounds_below_cutoff(bounds, minimum):
+                return rule, rule_id, 'bounds'
+            continue
+        return rule, rule_id, 'exclude'
     return None
+
+
+def nvd_unmonitored_only(
+    cve: dict[str, Any],
+    monitored_vendors: set[str] | None,
+) -> list[str] | None:
+    """Return distinct unmonitored vendor names if every vulnerable NVD match is unmonitored, else None.
+
+    Returns None when monitored_vendors is empty, when NVD has no configurations or malformed/negated
+    configurations, or when any vulnerable match has a wildcard or monitored vendor.
+    """
+    if not monitored_vendors:
+        return None
+    matches = _vulnerable_matches(cve)
+    if not matches:
+        return None
+    monitored = {vendor.casefold() for vendor in monitored_vendors}
+    vendors: list[str] = []
+    seen: set[str] = set()
+    for _, parts in matches:
+        vendor = parts[3]
+        if vendor in ('*', '-') or vendor.casefold() in monitored:
+            return None
+        key = vendor.casefold()
+        if key not in seen:
+            seen.add(key)
+            vendors.append(vendor)
+    return vendors
+
+
+def evaluate_csaf_documents(
+    documents: list[dict[str, Any]],
+    rules: list[dict[str, Any]],
+    monitored_vendors: set[str] | None = None,
+    extra_unmonitored: list[str] | None = None,
+) -> tuple[list[int], str] | None:
+    """Evaluate one or more CSAF documents together under conservative rule parity.
+
+    Auto-files only when every document has parseable affected entries, every monitored affected
+    product across all documents is covered, no affected product is unidentified, and at least
+    one rule matches. Unmonitored vendors from CSAF (plus any extra_unmonitored vendors from
+    an associated NVD record) are noted in the explanation without blocking filing.
+    """
+    if not documents:
+        return None
+    all_entries: list[dict[str, Any]] = []
+    for document in documents:
+        doc_entries = _csaf_affected_products(document)
+        if not doc_entries:
+            return None
+        all_entries.extend(doc_entries)
+    monitored = {vendor.casefold() for vendor in monitored_vendors} if monitored_vendors else None
+    applied: list[int] = []
+    explanations: list[str] = []
+    unmonitored: list[str] = []
+    unmonitored_seen: set[str] = set()
+    for entry in all_entries:
+        vendor, product, fixed, bounds = entry['vendor'], entry['product'], entry['fixed'], entry.get('bounds')
+        if not vendor or not product:
+            return None
+        covered = _cover_csaf_entry(vendor, product, fixed, bounds, rules)
+        if covered is None:
+            if monitored and vendor.casefold() not in monitored:
+                key = vendor.casefold()
+                if key not in unmonitored_seen:
+                    unmonitored_seen.add(key)
+                    unmonitored.append(vendor)
+                continue
+            return None
+        rule, rule_id, via = covered
+        if rule_id not in applied:
+            applied.append(rule_id)
+        version_text = '.'.join(map(str, fixed)) if fixed else ''
+        range_text = entry.get('range_text') or ''
+        if rule['kind'] == 'baseline':
+            if via == 'bounds':
+                text = (f"rule #{rule_id} baseline for {vendor}/{product}, branch {rule.get('branch')} "
+                        f"(minimum {rule.get('minimum_version')}), CSAF affected {range_text}")
+            else:
+                text = (f"rule #{rule_id} baseline for {vendor}/{product}, branch {rule.get('branch')} "
+                        f"(minimum {rule.get('minimum_version')}), CSAF fixed in {version_text} at or below the minimum")
+        elif rule['kind'] == 'deployed':
+            if via == 'bounds':
+                text = (f"rule #{rule_id} deployed version(s) {rule.get('minimum_version')} for {vendor}/{product}, "
+                        f"CSAF affected {range_text}")
+            else:
+                text = (f"rule #{rule_id} deployed version(s) {rule.get('minimum_version')} for {vendor}/{product}, "
+                        f"CSAF fixed in {version_text} at or below deployed version(s)")
+        elif rule.get('minimum_version'):
+            if via == 'bounds':
+                text = (f"rule #{rule_id} versions below {rule.get('minimum_version')} not deployed for {vendor}/{product}, "
+                        f"CSAF affected {range_text}")
+            else:
+                text = (f"rule #{rule_id} versions below {rule.get('minimum_version')} not deployed for {vendor}/{product}, "
+                        f"CSAF fixed in {version_text} at or below the cutoff")
+        else:
+            text = f"rule #{rule_id} exclude for {vendor}/{product}, product not deployed"
+        reason = str(rule.get('reason') or '').strip()
+        if reason:
+            text += f': {reason}'
+        if text not in explanations:
+            explanations.append(text)
+    if not applied:
+        return None
+    for vendor in extra_unmonitored or ():
+        key = vendor.casefold()
+        if key not in unmonitored_seen:
+            unmonitored_seen.add(key)
+            unmonitored.append(vendor)
+    if unmonitored:
+        explanations.append(f"unmonitored vendor(s) not evaluated: {', '.join(unmonitored)}")
+    return applied, '; '.join(explanations)
 
 
 def evaluate_csaf(
@@ -691,75 +1023,32 @@ def evaluate_csaf(
     line (fixed in F means the affected versions lie below F). Unparseable versions, ambiguous
     fixes, and unidentified products stay in the Inbox.
     """
-    entries = _csaf_affected_products(document)
-    if not entries:
-        return None
-    monitored = {vendor.casefold() for vendor in monitored_vendors} if monitored_vendors else None
-    applied: list[int] = []
-    explanations: list[str] = []
-    unmonitored: list[str] = []
-    unmonitored_seen: set[str] = set()
-    for entry in entries:
-        vendor, product, fixed = entry['vendor'], entry['product'], entry['fixed']
-        if not vendor or not product:
-            return None
-        covered = _cover_csaf_entry(vendor, product, fixed, rules)
-        if covered is None:
-            if monitored and vendor.casefold() not in monitored:
-                key = vendor.casefold()
-                if key not in unmonitored_seen:
-                    unmonitored_seen.add(key)
-                    unmonitored.append(vendor)
-                continue
-            return None
-        rule, rule_id = covered
-        if rule_id not in applied:
-            applied.append(rule_id)
-        version_text = '.'.join(map(str, fixed)) if fixed else ''
-        if rule['kind'] == 'baseline':
-            text = (f"rule #{rule_id} baseline for {vendor}/{product}, branch {rule.get('branch')} "
-                    f"(minimum {rule.get('minimum_version')}), CSAF fixed in {version_text} at or below the minimum")
-        elif rule['kind'] == 'deployed':
-            text = (f"rule #{rule_id} deployed version(s) {rule.get('minimum_version')} for {vendor}/{product}, "
-                    f"CSAF fixed in {version_text} at or below deployed version(s)")
-        elif rule.get('minimum_version'):
-            text = (f"rule #{rule_id} versions below {rule.get('minimum_version')} not deployed for {vendor}/{product}, "
-                    f"CSAF fixed in {version_text} at or below the cutoff")
-        else:
-            text = f"rule #{rule_id} exclude for {vendor}/{product}, product not deployed"
-        reason = str(rule.get('reason') or '').strip()
-        if reason:
-            text += f': {reason}'
-        if text not in explanations:
-            explanations.append(text)
-    if not applied:
-        return None
-    if unmonitored:
-        explanations.append(f"unmonitored vendor(s) not evaluated: {', '.join(unmonitored)}")
-    return applied, '; '.join(explanations)
+    return evaluate_csaf_documents([document], rules, monitored_vendors)
 
 
-def uncovered_products(
-    document: dict[str, Any],
+def uncovered_csaf_documents(
+    documents: list[dict[str, Any]],
     rules: list[dict[str, Any]],
     monitored_vendors: set[str] | None = None,
 ) -> list[str] | None:
-    """Return deduplicated vendor/product strings blocking auto-filing, or None if config is unevaluable."""
+    """Return deduplicated vendor/product strings blocking auto-filing across CSAF documents, or None if unevaluable."""
+    if not documents:
+        return None
     monitored = {vendor.casefold() for vendor in monitored_vendors} if monitored_vendors else None
-    if 'document' in document:
+    uncovered: list[str] = []
+    seen: set[str] = set()
+    unmonitored_labels: list[str] = []
+    unmonitored_seen: set[str] = set()
+    any_covered = False
+    for document in documents:
         entries = _csaf_affected_products(document)
         if not entries:
             return None
-        uncovered: list[str] = []
-        seen: set[str] = set()
-        unmonitored_labels: list[str] = []
-        unmonitored_seen: set[str] = set()
-        any_covered = False
         for entry in entries:
-            vendor, product, fixed = entry['vendor'], entry['product'], entry['fixed']
+            vendor, product, fixed, bounds = entry['vendor'], entry['product'], entry['fixed'], entry.get('bounds')
             if not vendor or not product:
                 return None
-            covered = _cover_csaf_entry(vendor, product, fixed, rules) is not None
+            covered = _cover_csaf_entry(vendor, product, fixed, bounds, rules) is not None
             if covered:
                 any_covered = True
             elif not monitored or vendor.casefold() in monitored:
@@ -774,9 +1063,20 @@ def uncovered_products(
                 if key not in unmonitored_seen:
                     unmonitored_seen.add(key)
                     unmonitored_labels.append(label)
-        if uncovered:
-            return uncovered
-        return [] if any_covered else unmonitored_labels
+    if uncovered:
+        return uncovered
+    return [] if any_covered else unmonitored_labels
+
+
+def uncovered_products(
+    document: dict[str, Any],
+    rules: list[dict[str, Any]],
+    monitored_vendors: set[str] | None = None,
+) -> list[str] | None:
+    """Return deduplicated vendor/product strings blocking auto-filing, or None if config is unevaluable."""
+    if 'document' in document:
+        return uncovered_csaf_documents([document], rules, monitored_vendors)
+    monitored = {vendor.casefold() for vendor in monitored_vendors} if monitored_vendors else None
 
     matches = _vulnerable_matches(document)
     if matches is None:

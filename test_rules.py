@@ -2,7 +2,15 @@
 
 import unittest
 
-from rules import _csaf_affected_products, _version, evaluate, evaluate_csaf, match_status, uncovered_products
+from rules import (
+    _csaf_affected_products,
+    _version,
+    evaluate,
+    evaluate_csaf,
+    match_status,
+    parse_vers_ranges,
+    uncovered_products,
+)
 
 
 def cpe(product='widget', version='1.4', vendor='acme'):
@@ -386,6 +394,136 @@ class EvaluateCsafTest(unittest.TestCase):
             product_tree=tree,
         )
         self.assertIsNone(evaluate_csaf(unidentified, [f5_rule], monitored_vendors={'f5'}))
+
+    def test_parse_vers_ranges_valid_and_conservative_rejections(self):
+        self.assertEqual(
+            parse_vers_ranges('vers:generic/>=17.1.0|<=17.1.3'),
+            [((17, 1, 0), False, (17, 1, 3), False)],
+        )
+        self.assertEqual(
+            parse_vers_ranges('vers:generic/<17.1.3'),
+            [(None, False, (17, 1, 3), True)],
+        )
+        self.assertEqual(
+            parse_vers_ranges('vers:generic/>=20.0.0'),
+            [((20, 0, 0), False, None, False)],
+        )
+        self.assertEqual(
+            parse_vers_ranges('vers:generic/>=1.0|<=1.2|>=2.0|<2.3'),
+            [((1, 0), False, (1, 2), False), ((2, 0), False, (2, 3), True)],
+        )
+        self.assertEqual(
+            parse_vers_ranges('vers:generic/1.2.3'),
+            [((1, 2, 3), False, (1, 2, 3), False)],
+        )
+        self.assertEqual(
+            parse_vers_ranges('vers:generic/=1.2.3'),
+            [((1, 2, 3), False, (1, 2, 3), False)],
+        )
+        for bad in (
+            'vers:generic/*',
+            'vers:generic/all',
+            'vers:generic/!=1.2.3',
+            'vers:generic/1.2.3-rc1',
+            'vers:generic/>=2.0|<=1.0',
+            'vers:generic/>=1.0|<1.0',
+            'vers:generic/',
+            '17.1.0 - 17.1.3',
+        ):
+            self.assertIsNone(parse_vers_ranges(bad), bad)
+
+    def test_csaf_vers_range_widens_inclusive_upper_and_refines_with_sibling_fixed(self):
+        def make_f5_doc(aff_name, aff_cat='product_version_range', fixed_names=(), status_key='known_affected'):
+            leaves = [
+                {'category': aff_cat, 'name': aff_name,
+                 'product': {'name': f'BIG-IP {aff_name}', 'product_id': 'aff-1',
+                             'product_identification_helper': {'cpe': 'cpe:2.3:a:f5:big-ip:*:*:*:*:*:*:*:*'}}},
+            ]
+            fixed_ids = []
+            for idx, fname in enumerate(fixed_names, start=1):
+                fid = f'fix-{idx}'
+                fixed_ids.append(fid)
+                leaves.append({
+                    'category': 'product_version', 'name': fname,
+                    'product': {'name': f'BIG-IP {fname}', 'product_id': fid,
+                                'product_identification_helper': {'cpe': 'cpe:2.3:a:f5:big-ip:*:*:*:*:*:*:*:*'}},
+                })
+            tree = {'branches': [{'category': 'product_name', 'name': 'BIG-IP', 'branches': [
+                {'category': 'product_family', 'name': '17.x', 'branches': leaves},
+            ]}]}
+            ps = {status_key: ['aff-1']}
+            if fixed_ids:
+                ps['fixed'] = fixed_ids
+            return self._doc([{'cve': 'CVE-2026-1001', 'product_status': ps}], product_tree=tree)
+
+        # Inclusive <=17.1.2 without a 17.1.2.* sibling fix widens to <17.1.3.
+        doc_older = make_f5_doc('vers:generic/>=17.1.0|<=17.1.2', fixed_names=['17.1.3'])
+        self.assertIsNotNone(evaluate_csaf(doc_older, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='17.1.3.5')]))
+        self.assertIsNone(evaluate_csaf(doc_older, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='17.1.2.9')]))
+
+        # Unfixed <=17.1.3 widens to <17.1.4 so deployed 17.1.3.5 stays in Inbox.
+        doc_unfixed = make_f5_doc('vers:generic/>=17.1.0|<=17.1.3')
+        self.assertIsNone(evaluate_csaf(doc_unfixed, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='17.1.3.5')]))
+
+        # Sibling fixed 17.1.3.5 refines <=17.1.3 to <17.1.3.5.
+        doc_fixed = make_f5_doc('vers:generic/>=17.1.0|<=17.1.3', fixed_names=['17.1.3.5'])
+        res = evaluate_csaf(doc_fixed, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='17.1.3.5, 17.5.1.9')])
+        self.assertIsNotNone(res)
+        self.assertIn('fixed in 17.1.3.5', res[1])
+        self.assertIsNone(evaluate_csaf(doc_fixed, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='17.1.3.4, 17.5.1.9')]))
+
+        # Baseline and older rules also work with refined vers: bounds.
+        self.assertIsNotNone(evaluate_csaf(doc_fixed, [rule(1, kind='baseline', vendor='f5', product='big-ip', branch='17.1', minimum_version='17.1.3.5')]))
+        self.assertIsNone(evaluate_csaf(doc_fixed, [rule(1, kind='baseline', vendor='f5', product='big-ip', branch='17.1', minimum_version='17.1.3.4')]))
+        self.assertIsNotNone(evaluate_csaf(doc_fixed, [rule(1, kind='exclude', vendor='f5', product='big-ip', minimum_version='17.1.3.5')]))
+        self.assertIsNone(evaluate_csaf(doc_unfixed, [rule(1, kind='exclude', vendor='f5', product='big-ip', minimum_version='17.1.3.5')]))
+
+        # Non-numeric hotfix (e.g. 1.5.4-HR1) must NOT refine <=1.5.4.
+        doc_hr = make_f5_doc('vers:generic/>=1.5.0|<=1.5.4', fixed_names=['1.5.4-HR1'])
+        self.assertIsNone(evaluate_csaf(doc_hr, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='1.5.4')]))
+
+        # Exact product_version '17.1.0' widens to <17.1.1 without fix, or <17.1.0.3 with sibling fix.
+        doc_exact_unfixed = make_f5_doc('17.1.0', aff_cat='product_version')
+        self.assertIsNone(evaluate_csaf(doc_exact_unfixed, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='17.1.0.3')]))
+        self.assertIsNotNone(evaluate_csaf(doc_exact_unfixed, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='17.1.1')]))
+        doc_exact_fixed = make_f5_doc('17.1.0', aff_cat='product_version', fixed_names=['17.1.0.3'])
+        self.assertIsNotNone(evaluate_csaf(doc_exact_fixed, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='17.1.0.3')]))
+
+        # under_investigation never auto-files by version rules.
+        doc_ui = make_f5_doc('vers:generic/>=17.1.0|<=17.1.2', status_key='under_investigation')
+        self.assertIsNone(evaluate_csaf(doc_ui, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='17.1.3.5')]))
+
+        # Multi-interval vers: requires EVERY interval to be covered.
+        doc_multi = make_f5_doc('vers:generic/>=16.1.0|<=16.1.5|>=17.1.0|<=17.1.3')
+        self.assertIsNone(evaluate_csaf(doc_multi, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='17.1.3.5')]))
+        self.assertIsNotNone(evaluate_csaf(doc_multi, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='17.5.1.9')]))
+
+    def test_csaf_sibling_fixed_does_not_leak_across_separate_product_branches(self):
+        tree = {'branches': [
+            {'category': 'product_name', 'name': 'BIG-IP (Standard)', 'branches': [
+                {'category': 'product_family', 'name': '17.x', 'branches': [
+                    {'category': 'product_version_range', 'name': 'vers:generic/>=17.1.0|<=17.1.3',
+                     'product': {'name': 'Standard', 'product_id': 'std-aff',
+                                 'product_identification_helper': {'cpe': 'cpe:2.3:a:f5:big-ip:*:*:*:*:*:*:*:*'}}},
+                    {'category': 'product_version', 'name': '17.1.3.5',
+                     'product': {'name': 'Standard Fix', 'product_id': 'std-fix',
+                                 'product_identification_helper': {'cpe': 'cpe:2.3:a:f5:big-ip:*:*:*:*:*:*:*:*'}}},
+                ]},
+            ]},
+            {'category': 'product_name', 'name': 'BIG-IP (Appliance Mode)', 'branches': [
+                {'category': 'product_family', 'name': '17.x', 'branches': [
+                    {'category': 'product_version_range', 'name': 'vers:generic/>=17.1.0|<=17.1.3',
+                     'product': {'name': 'Appliance', 'product_id': 'app-aff',
+                                 'product_identification_helper': {'cpe': 'cpe:2.3:a:f5:big-ip:*:*:*:*:*:*:*:*'}}},
+                ]},
+            ]},
+        ]}
+        doc = self._doc([{'cve': 'CVE-2026-1002', 'product_status': {
+            'known_affected': ['std-aff', 'app-aff'],
+            'fixed': ['std-fix'],
+        }}], product_tree=tree)
+        # Appliance Mode branch has no fix under 17.1.3, so 17.1.3.5 must NOT auto-file.
+        self.assertIsNone(evaluate_csaf(doc, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='17.1.3.5')]))
 
 
 if __name__ == '__main__':

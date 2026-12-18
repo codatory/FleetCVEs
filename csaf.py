@@ -400,10 +400,147 @@ def _vulnerabilities(document):
     return [item for item in document.get('vulnerabilities') or [] if isinstance(item, dict)]
 
 
-def document_product_status(document, limit=10):
-    """{status: {count, sample}} across vulnerabilities, truncated for display."""
+def _matching_vulnerabilities(document, cve_id=None):
+    """Vulnerabilities matching cve_id when present, else all vulnerabilities in the document."""
+    vulns = _vulnerabilities(document)
+    if not cve_id:
+        return vulns
+    target = str(cve_id).strip().upper()
+    matched = [v for v in vulns if target in [cid.upper() for cid in cve_ids({'vulnerabilities': [v]})]]
+    return matched or vulns
+
+
+def _product_names(document) -> dict[str, str]:
+    """Map CSAF product_id -> human-readable product name from product_tree."""
+    names: dict[str, str] = {}
+
+    def register(node, product_obj=None):
+        product = product_obj if isinstance(product_obj, dict) else (
+            node.get('product') if isinstance(node.get('product'), dict) else {}
+        )
+        ident = product.get('product_id') or node.get('product_id')
+        name = product.get('name') or node.get('name')
+        if isinstance(ident, str) and ident.strip() and isinstance(name, str) and name.strip():
+            names.setdefault(ident.strip(), name.strip())
+
+    def visit(nodes, depth=0):
+        if depth > 64 or not isinstance(nodes, list):
+            return
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            register(node)
+            visit(node.get('branches'), depth + 1)
+
+    tree = document.get('product_tree')
+    if isinstance(tree, dict):
+        visit(tree.get('branches'))
+        for full_name in tree.get('full_product_names') or []:
+            if isinstance(full_name, dict):
+                register(full_name, full_name)
+        for rel in tree.get('relationships') or []:
+            if isinstance(rel, dict) and isinstance(rel.get('full_product_name'), dict):
+                register(rel['full_product_name'], rel['full_product_name'])
+    elif isinstance(tree, list):
+        visit(tree)
+    return names
+
+
+def _norm_text(text: str) -> str:
+    return ' '.join(text.split()).casefold()
+
+
+def document_notes(document, *, cve_id=None, limit=20) -> list[dict[str, Any]]:
+    """Deduplicated document and vulnerability notes for display: category, title, text."""
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def collect(raw_notes):
+        for note in raw_notes if isinstance(raw_notes, list) else []:
+            if not isinstance(note, dict):
+                continue
+            text = _text(note.get('text'))
+            if not text:
+                continue
+            key = _norm_text(text)
+            if key in seen:
+                continue
+            seen.add(key)
+            items.append({
+                'category': _text(note.get('category')),
+                'title': _text(note.get('title')),
+                'text': text,
+            })
+            if len(items) >= limit:
+                return True
+        return False
+
+    container = document.get('document')
+    if isinstance(container, dict) and collect(container.get('notes')):
+        return items
+    for vulnerability in _matching_vulnerabilities(document, cve_id):
+        if collect(vulnerability.get('notes')):
+            return items
+    return items
+
+
+def document_threats(document, *, cve_id=None, limit=20, product_limit=10) -> list[dict[str, Any]]:
+    """Deduplicated vulnerability threat/impact statements with resolved product names."""
+    names = _product_names(document)
+    items: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for vulnerability in _matching_vulnerabilities(document, cve_id):
+        for threat in vulnerability.get('threats') or []:
+            if not isinstance(threat, dict):
+                continue
+            details = _text(threat.get('details'))
+            if not details:
+                continue
+            category = _text(threat.get('category'))
+            key = ((category or '').casefold(), _norm_text(details))
+            if key in seen:
+                continue
+            seen.add(key)
+            raw_ids = threat.get('product_ids')
+            pids = raw_ids if isinstance(raw_ids, list) else [raw_ids] if isinstance(raw_ids, str) else []
+            resolved: list[str] = []
+            seen_prods: set[str] = set()
+            for pid in pids:
+                if not isinstance(pid, (str, int, float)):
+                    continue
+                label = names.get(str(pid), str(pid))
+                if label not in seen_prods:
+                    seen_prods.add(label)
+                    resolved.append(label)
+            items.append({
+                'category': category,
+                'details': details,
+                'products': resolved[:product_limit],
+                'product_count': len(resolved),
+            })
+            if len(items) >= limit:
+                return items
+    return items
+
+
+def document_impact(document, *, cve_id=None) -> str | None:
+    """Primary vendor impact statement from threats (category='impact') or impact notes."""
+    for threat in document_threats(document, cve_id=cve_id):
+        if (threat.get('category') or '').casefold() == 'impact' and threat.get('details'):
+            return str(threat['details'])
+    for note in document_notes(document, cve_id=cve_id):
+        title = (note.get('title') or '').casefold()
+        category = (note.get('category') or '').casefold()
+        if (title == 'impact' or category == 'impact') and note.get('text'):
+            return str(note['text'])
+    return None
+
+
+def document_product_status(document, limit=10, *, cve_id=None):
+    """{status: {count, sample}} across vulnerabilities with resolved product names, truncated for display."""
+    names = _product_names(document)
     summary: dict[str, dict[str, Any]] = {}
-    for vulnerability in _vulnerabilities(document):
+    for vulnerability in _matching_vulnerabilities(document, cve_id):
         status = vulnerability.get('product_status')
         if not isinstance(status, dict):
             continue
@@ -411,29 +548,35 @@ def document_product_status(document, limit=10):
             if not isinstance(key, str):
                 continue
             items = values if isinstance(values, list) else [values] if isinstance(values, str) else []
-            items = [str(item) for item in items if isinstance(item, (str, int, float))]
+            resolved = [names.get(str(item), str(item)) for item in items if isinstance(item, (str, int, float))]
             entry = summary.setdefault(key, {'count': 0, 'sample': []})
-            entry['count'] += len(items)
-            entry['sample'].extend(items[:max(0, limit - len(entry['sample']))])
+            entry['count'] += len(resolved)
+            for label in resolved:
+                if len(entry['sample']) >= limit:
+                    break
+                if label not in entry['sample']:
+                    entry['sample'].append(label)
     return summary
 
 
-def document_remediations(document, limit=20):
-    """Distinct remediation summaries for display: category, fixed version, link."""
+def document_remediations(document, limit=20, *, cve_id=None):
+    """Distinct remediation summaries for display: category, fixed version, details, link."""
     items, seen = [], set()
-    for vulnerability in _vulnerabilities(document):
+    for vulnerability in _matching_vulnerabilities(document, cve_id):
         for remediation in vulnerability.get('remediations') or []:
             if not isinstance(remediation, dict):
                 continue
             fixed = remediation.get('fixedVersion') or remediation.get('fixedBuild')
             url = remediation.get('url')
-            key = (str(remediation.get('category')), str(fixed), str(url))
+            details = _text(remediation.get('details'))
+            key = (str(remediation.get('category')), str(fixed), str(url), _norm_text(details) if details else '')
             if key in seen:
                 continue
             seen.add(key)
             items.append({
                 'category': remediation.get('category') if isinstance(remediation.get('category'), str) else None,
                 'fixed_version': fixed if isinstance(fixed, str) else None,
+                'details': details,
                 'url': url if isinstance(url, str) and url.startswith(('http://', 'https://')) else None,
             })
             if len(items) >= limit:
