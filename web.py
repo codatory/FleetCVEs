@@ -654,11 +654,15 @@ def index():
             ui.label('Vendor product catalog').classes('text-lg font-semibold')
             ui.label('Known CPE products seen in the database for a vendor. Select products to bulk-assign them to an existing rule or create a new grouped rule.').classes('text-sm text-gray-600')
             selected_products: set[str] = set()
+            def reload_products() -> None:
+                selected_products.clear()
+                show_products.refresh()
+
             with ui.row().classes('items-end gap-2 flex-wrap'):
                 prod_vendor = ui.input('Vendor', value=(store.coverage()[0]['vendor'] if store.coverage() else '')).props('placeholder="e.g. f5"').classes('w-44')
                 prod_search = ui.input('Filter products').props('clearable').classes('w-56')
                 prod_status = ui.select({'all': 'All products', 'unclassified': 'Unclassified only', 'covered': 'Covered by rules'}, value='all', label='Status').classes('w-44')
-                ui.button('Load', on_click=lambda: (selected_products.clear(), show_products.refresh())).props('outline dense')
+                ui.button('Load', on_click=reload_products).props('outline dense')
 
             @ui.refreshable
             def show_products():
@@ -678,10 +682,14 @@ def index():
                     )
                 ]
                 vendor_rules = [r for r in store.rules_list() if r['vendor'].casefold() == vname.casefold()]
+                def select_visible() -> None:
+                    selected_products.update(i['product'] for i in filtered)
+                    show_products.refresh()
+
                 with ui.row().classes('w-full items-center gap-2 flex-wrap py-2 border-b'):
                     ui.label(f"{len(filtered)} of {len(all_items)} products · {len(selected_products)} selected").classes('text-sm font-medium')
-                    ui.button('Select visible', on_click=lambda: (selected_products.update(i['product'] for i in filtered), show_products.refresh())).props('flat dense')
-                    ui.button('Clear', on_click=lambda: (selected_products.clear(), show_products.refresh())).props('flat dense')
+                    ui.button('Select visible', on_click=select_visible).props('flat dense')
+                    ui.button('Clear', on_click=reload_products).props('flat dense')
                     ui.space()
                     if vendor_rules:
                         target_rule = ui.select({r['id']: f"#{r['id']} · {rule_short_label(r)}" for r in vendor_rules}, value=vendor_rules[0]['id'], label='Existing rule').classes('w-72')
@@ -723,7 +731,7 @@ def index():
                 if len(filtered) > 250:
                     ui.label(f'Showing first 250 of {len(filtered)} matching products; refine the filter above to see more.').classes('text-xs text-gray-500')
 
-            prod_vendor.on('keydown.enter', lambda: (selected_products.clear(), show_products.refresh()))
+            prod_vendor.on('keydown.enter', reload_products)
             prod_search.on('keydown.enter', lambda: show_products.refresh())
             prod_status.on_value_change(lambda _: show_products.refresh())
             show_products()
