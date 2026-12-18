@@ -133,6 +133,28 @@ class WebApiTest(unittest.TestCase):
         asyncio.run(run())
         self.assertEqual(calls, [False, True])
 
+    def test_available_rule_products_hides_only_enabled_not_deployed_exclusions(self):
+        pairs = [
+            {'vendor': 'f5', 'product': 'nginx_plus'},
+            {'vendor': 'f5', 'product': 'big-ip_ltm'},
+            {'vendor': 'f5', 'product': 'waf'},
+            {'vendor': 'f5', 'product': 'dos'},
+        ]
+        rules = [
+            {'kind': 'exclude', 'vendor': 'F5', 'product': 'nginx_plus', 'minimum_version': None, 'enabled': 1},
+            # Disabled exclusion must NOT hide the product.
+            {'kind': 'exclude', 'vendor': 'f5', 'product': 'waf', 'minimum_version': None, 'enabled': 0},
+            # Older-version cutoff and baseline rules must NOT hide the product.
+            {'kind': 'exclude', 'vendor': 'f5', 'product': 'dos', 'minimum_version': '4.0.0', 'enabled': 1},
+            {'kind': 'baseline', 'vendor': 'f5', 'product': 'big-ip_ltm', 'branch': '17.1', 'minimum_version': '17.1.2', 'enabled': 1},
+        ]
+        remaining = web.available_rule_products(pairs, rules)
+        self.assertEqual([p['product'] for p in remaining], ['big-ip_ltm', 'waf', 'dos'])
+        excluded = web.excluded_product_keys(rules)
+        self.assertFalse(web.has_unexcluded_product('f5/nginx_plus', excluded))
+        self.assertTrue(web.has_unexcluded_product('f5/nginx_plus, f5/big-ip_ltm', excluded))
+        self.assertFalse(web.has_unexcluded_product('', excluded))
+
 
 if __name__ == '__main__':
     unittest.main()

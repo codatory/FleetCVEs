@@ -4,6 +4,7 @@ import json
 import logging
 import os
 from datetime import datetime
+from typing import Any
 from urllib.parse import quote, urlencode, urlsplit
 
 from fastapi import HTTPException, Request
@@ -285,6 +286,34 @@ def product_summary(products):
         return 'No NVD product mapping'
     first = pairs[0].replace('/', ' · ', 1).replace('_', ' ')
     return first + (f' +{len(pairs) - 1} more' if len(pairs) > 1 else '')
+
+
+def excluded_product_keys(rules: list[dict[str, Any]]) -> set[tuple[str, str]]:
+    """Case-insensitive (vendor, product) pairs covered by an enabled 'not deployed' exclusion rule."""
+    return {
+        (str(rule['vendor']).casefold(), str(rule['product']).casefold())
+        for rule in rules
+        if rule.get('enabled', True) and rule.get('kind') == 'exclude' and not rule.get('minimum_version')
+    }
+
+
+def available_rule_products(pairs: list[dict[str, Any]], rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Filter out vendor/product pairs already marked as not deployed."""
+    excluded = excluded_product_keys(rules)
+    return [pair for pair in pairs if (str(pair['vendor']).casefold(), str(pair['product']).casefold()) not in excluded]
+
+
+def has_unexcluded_product(products_text: str | None, excluded: set[tuple[str, str]]) -> bool:
+    """Return True when at least one display vendor/product pair is not already marked not deployed."""
+    if not products_text:
+        return False
+    for entry in products_text.split(', '):
+        if '/' not in entry:
+            return True
+        vendor_name, product_name = entry.split('/', 1)
+        if (vendor_name.casefold(), product_name.casefold()) not in excluded:
+            return True
+    return False
 
 
 def rule_summary(rule):
@@ -581,10 +610,17 @@ def index():
                 dialog.open()
 
             def product_rule(cve_id):
-                pairs = store.advisory_products(cve_id)
+                all_pairs = store.advisory_products(cve_id)
+                pairs = available_rule_products(all_pairs, store.rules_list())
+                if not pairs:
+                    ui.notify('All mapped products for this advisory are already marked as not deployed.', type='info')
+                    return
+                hidden = len(all_pairs) - len(pairs)
                 with ui.dialog() as dialog, ui.card().classes('w-full max-w-lg'):
                     ui.label('Create reusable product rule').classes('text-lg font-semibold')
                     ui.label(f'From {cve_id} · Applies to all existing and future matching advisories.').classes('text-sm text-gray-600')
+                    if hidden:
+                        ui.label(f"{hidden} {'product' if hidden == 1 else 'products'} already marked as not deployed hidden.").classes('text-xs text-gray-500')
                     pair = ui.select({i: f"{p['vendor']} / {p['product']}" for i, p in enumerate(pairs)}, value=0, label='Product this rule covers').classes('w-full')
                     rule_kind = ui.select({'exclude': 'Product not deployed', 'baseline': 'Minimum deployed version', 'older': 'Older versions not deployed'}, value='exclude', label='Rule').classes('w-full')
                     rule_branch = ui.input('Numeric branch (e.g. 17.6)').classes('w-full')
@@ -626,7 +662,9 @@ def index():
                 query = dict(search=search.value or '', vendor=vendor.value or '', product=product.value or '', severity=severity.value or '', source=source.value or '', state=state_filter, scope=scope.value, limit=50, offset=page['offset'])
                 total = store.advisory_count(**{k: query[k] for k in ('search', 'vendor', 'product', 'severity', 'state', 'scope', 'source')})
                 items = store.advisories(**query)
-                rules = {rule['id']: rule for rule in store.rules_list()} if any(item['rule_ids'] for item in items) else {}
+                all_rules = store.rules_list() if items else []
+                rules = {rule['id']: rule for rule in all_rules}
+                excluded_products = excluded_product_keys(all_rules)
                 monitored = store.coverage() if scope.value == 'covered' else []
                 with ui.row().classes('w-full items-center gap-2 flex-wrap'):
                     ui.label(f"{total:,} {'advisory' if total == 1 else 'advisories'}").classes('font-medium')
@@ -693,7 +731,7 @@ def index():
                             if item.get('disposition'):
                                 ui.button('Reopen', on_click=lambda _, cid=item['id']: change(lambda: store.set_disposition(cid, None), show_items.refresh)).props('flat dense').tooltip('Clear manual decision and reapply rules')
                             ui.button('Edit notes' if item.get('notes') else 'Add note', on_click=lambda _, i=item: edit_notes(i)).props('flat dense')
-                            if item.get('products'):
+                            if has_unexcluded_product(item.get('products'), excluded_products):
                                 ui.button('Create rule', on_click=lambda _, cid=item['id']: product_rule(cid)).props('flat dense')
                         if item.get('notes'):
                             ui.label('Note: ' + item['notes']).classes('text-xs text-gray-600 whitespace-pre-wrap')
