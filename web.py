@@ -84,6 +84,12 @@ class Disposition(BaseModel):
     disposition: str | None
 
 
+class Remediation(BaseModel):
+    available: str | None = None
+    approach: str | None = None
+    status: str | None = None
+
+
 class CsafProvider(BaseModel):
     base_url: str
     name: str = ''
@@ -118,13 +124,43 @@ def apply(fn, *args):
 
 
 @app.get('/api/advisories')
-def api_advisories(search: str = '', vendor: str = '', product: str = '', severity: str = '', state: str = 'inbox', limit: int = 50, offset: int = 0, scope: str = 'all', source: str = ''):
-    return apply(store.advisories, search, vendor, product, severity, state, limit, offset, scope, source)
+def api_advisories(
+    search: str = '',
+    vendor: str = '',
+    product: str = '',
+    severity: str = '',
+    state: str = 'inbox',
+    limit: int = 50,
+    offset: int = 0,
+    scope: str = 'all',
+    source: str = '',
+    remediation_available: str = '',
+    remediation_approach: str = '',
+    remediation_status: str = '',
+):
+    return apply(
+        store.advisories, search, vendor, product, severity, state, limit, offset, scope, source,
+        remediation_available, remediation_approach, remediation_status,
+    )
 
 
 @app.get('/api/advisories/count')
-def api_advisory_count(search: str = '', vendor: str = '', product: str = '', severity: str = '', state: str = 'inbox', scope: str = 'all', source: str = ''):
-    return {'total': apply(store.advisory_count, search, vendor, product, severity, state, scope, source)}
+def api_advisory_count(
+    search: str = '',
+    vendor: str = '',
+    product: str = '',
+    severity: str = '',
+    state: str = 'inbox',
+    scope: str = 'all',
+    source: str = '',
+    remediation_available: str = '',
+    remediation_approach: str = '',
+    remediation_status: str = '',
+):
+    return {'total': apply(
+        store.advisory_count, search, vendor, product, severity, state, scope, source,
+        remediation_available, remediation_approach, remediation_status,
+    )}
 
 @app.get('/api/advisories/{cve_id}')
 def api_advisory_detail(cve_id: str):
@@ -146,6 +182,20 @@ def api_notes(cve_id: str, data: Notes):
 def api_disposition(cve_id: str, data: Disposition):
     apply(store.set_disposition, cve_id, data.disposition)
     return {'ok': True}
+
+
+@app.put('/api/advisories/{cve_id}/remediation')
+def api_remediation(cve_id: str, data: Remediation):
+    fields = data.model_fields_set
+    kwargs = {}
+    if 'available' in fields:
+        kwargs['available'] = data.available
+    if 'approach' in fields:
+        kwargs['approach'] = data.approach
+    if 'status' in fields:
+        kwargs['status'] = data.status
+    result = apply(lambda: store.set_remediation(cve_id, **kwargs))
+    return {'ok': True, **result}
 
 
 @app.get('/api/coverage')
@@ -281,11 +331,28 @@ def api_remove_csaf_provider(ident: int):
 
 @app.get('/api/export')
 @app.get('/api/export.csv')
-def api_export_csv(search: str = '', vendor: str = '', product: str = '', severity: str = '', state: str = 'all', scope: str = 'all', source: str = ''):
+def api_export_csv(
+    search: str = '',
+    vendor: str = '',
+    product: str = '',
+    severity: str = '',
+    state: str = 'all',
+    scope: str = 'all',
+    source: str = '',
+    remediation_available: str = '',
+    remediation_approach: str = '',
+    remediation_status: str = '',
+):
     # Validate filter arguments eagerly before streaming headers.
-    apply(store._where, search, vendor, product, severity, state, scope, source)
+    apply(
+        store._where, search, vendor, product, severity, state, scope, source,
+        remediation_available, remediation_approach, remediation_status,
+    )
     return StreamingResponse(
-        store.iter_export_csv(search, vendor, product, severity, state, scope, source),
+        store.iter_export_csv(
+            search, vendor, product, severity, state, scope, source,
+            remediation_available, remediation_approach, remediation_status,
+        ),
         media_type='text/csv; charset=utf-8',
         headers={'Content-Disposition': 'attachment; filename="advisories.csv"'},
     )
@@ -616,6 +683,47 @@ _RULE_KIND_BADGE: dict[str, tuple[str, str]] = {
     'baseline': ('Baseline', 'bg-indigo-100 text-indigo-900 border border-indigo-200'),
     'older': ('Older retired', 'bg-purple-100 text-purple-900 border border-purple-200'),
 }
+
+_REMEDIATION_AVAILABLE_OPTIONS: dict[str, str] = {
+    '': 'Unassessed',
+    'patch': 'Patch available',
+    'workaround': 'Workaround only',
+    'none': 'None available',
+}
+
+_REMEDIATION_APPROACH_OPTIONS: dict[str, str] = {
+    '': 'Not chosen',
+    'patch': 'Patch',
+    'workaround': 'Workaround',
+    'compensating_control': 'Compensating control',
+    'not_used': 'Feature / config not used',
+    'mitigated': 'Mitigated (auth / policy)',
+    'waiting_vendor': 'Waiting on vendor',
+}
+
+_REMEDIATION_STATUS_OPTIONS: dict[str, str] = {
+    '': 'Not started',
+    'investigating': 'Investigating',
+    'testing': 'Testing',
+    'deploying': 'Deploying',
+    'deployed': 'Deployed (rule updated)',
+    'in_place': 'Mitigated / in place',
+}
+
+
+def remediation_summary(item: dict[str, Any]) -> str:
+    """Compact human-readable remediation summary for badges/history cards."""
+    parts = []
+    avail = item.get('remediation_available') or ''
+    app_val = item.get('remediation_approach') or ''
+    stat = item.get('remediation_status') or ''
+    if avail:
+        parts.append(_REMEDIATION_AVAILABLE_OPTIONS.get(avail, avail))
+    if app_val:
+        parts.append(_REMEDIATION_APPROACH_OPTIONS.get(app_val, app_val))
+    if stat:
+        parts.append(_REMEDIATION_STATUS_OPTIONS.get(stat, stat))
+    return ' · '.join(parts)
 
 
 def _short_date(value: str | None) -> str:
@@ -959,6 +1067,7 @@ def index():
                 ui.label('FleetCVEs').classes('text-lg font-bold tracking-tight text-gray-900')
                 with ui.tabs().props('dense no-caps indicator-color=primary active-color=primary').classes('text-gray-700 font-medium') as tabs:
                     inbox_tab = ui.tab('Inbox')
+                    verified_tab = ui.tab('Verified')
                     history_tab = ui.tab('History')
                     fleet_tab = ui.tab('Fleet')
                     sources_tab = ui.tab('Sources')
@@ -1317,7 +1426,42 @@ def index():
                                     if fresh.get('reason'):
                                         ui.label(fresh['reason']).classes('text-xs text-emerald-900')
                             elif fresh.get('disposition') == 'verified':
-                                ui.label('Verified manually — stays in Inbox until resolved.').classes('text-sm text-blue-950 bg-blue-50 border border-blue-300 rounded-md p-3 w-full')
+                                covering_hit = store.rules_covering_cves([cid], active_rules, monitored_set).get(cid)
+                                if covering_hit:
+                                    rids_hit, reason_hit = covering_hit
+                                    rule_tags = ', '.join(f'#{rid}' for rid in rids_hit)
+                                    with ui.row().classes('w-full items-center justify-between gap-2 bg-emerald-50 border border-emerald-300 rounded-md p-3'):
+                                        with ui.column().classes('gap-0.5 flex-1 min-w-0'):
+                                            ui.label(f'Now covered by your current rules ({rule_tags})').classes('text-sm font-semibold text-emerald-950')
+                                            ui.label(reason_hit).classes('text-xs text-emerald-900 break-words')
+                                        ui.button(
+                                            'Mark deployed & Resolve',
+                                            on_click=lambda: change(
+                                                lambda: (store.set_remediation(cid, status='deployed'), store.set_disposition(cid, 'resolved')),
+                                                refresh_all_views,
+                                            ),
+                                        ).props('unelevated dense no-caps size=sm color=positive')
+                                with ui.column().classes('w-full bg-blue-50 border border-blue-300 rounded-md p-3 gap-2'):
+                                    ui.label('Verified — Remediation Tracking').classes('text-xs font-bold uppercase tracking-wide text-blue-950')
+                                    with ui.row().classes('w-full gap-2 flex-wrap'):
+                                        d_avail = ui.select(
+                                            _REMEDIATION_AVAILABLE_OPTIONS,
+                                            value=fresh.get('remediation_available') or '',
+                                            label='Vendor remediation',
+                                        ).props('dense outlined bg-color=white').classes('flex-1 min-w-40')
+                                        d_app = ui.select(
+                                            _REMEDIATION_APPROACH_OPTIONS,
+                                            value=fresh.get('remediation_approach') or '',
+                                            label='Approach',
+                                        ).props('dense outlined bg-color=white').classes('flex-1 min-w-40')
+                                        d_stat = ui.select(
+                                            _REMEDIATION_STATUS_OPTIONS,
+                                            value=fresh.get('remediation_status') or '',
+                                            label='Progress',
+                                        ).props('dense outlined bg-color=white').classes('flex-1 min-w-40')
+                                        d_avail.on_value_change(lambda e: change(lambda: store.set_remediation(cid, available=e.value), refresh_all_views))
+                                        d_app.on_value_change(lambda e: change(lambda: store.set_remediation(cid, approach=e.value), refresh_all_views))
+                                        d_stat.on_value_change(lambda e: change(lambda: store.set_remediation(cid, status=e.value), refresh_all_views))
                             elif not fresh.get('products'):
                                 ui.label('No product mapping — manual review required.').classes('text-sm text-amber-950 bg-amber-50 border border-amber-300 rounded-md p-3 w-full')
                             elif fresh.get('state') == 'inbox':
@@ -1333,6 +1477,8 @@ def index():
                                             ui.button('Rule…', on_click=lambda: open_product_rule_dialog(cid)).props('unelevated dense no-caps size=sm color=primary')
                                 if not affected_line and not unruled_line:
                                     ui.label(uncovered_summary(uncovered)).classes('text-sm font-medium text-amber-950 bg-amber-50 border border-amber-300 rounded-md p-3 w-full break-words')
+                            elif remediation_summary(fresh):
+                                ui.label('Remediation: ' + remediation_summary(fresh)).classes('text-sm font-medium text-gray-900 bg-gray-100 border border-gray-300 rounded-md px-3 py-2 w-full')
 
                             nvd_sev = (fresh.get('severity') or '').upper()
                             csaf_sev = (fresh.get('csaf_severity') or '').upper()
@@ -1523,8 +1669,10 @@ def index():
                             with ui.row().classes('items-center gap-1.5 flex-wrap'):
                                 if state_filter == 'inbox':
                                     ui.button('N/A', on_click=lambda _, c=cid: change(lambda: store.set_disposition(c, 'not_applicable'), refresh_all_views)).props('outline dense no-caps size=sm color=grey-9')
-                                    if item.get('disposition') != 'verified':
-                                        ui.button('Verify', on_click=lambda _, c=cid: change(lambda: store.set_disposition(c, 'verified'), refresh_all_views)).props('outline dense no-caps size=sm color=primary')
+                                    ui.button(
+                                        'Verify',
+                                        on_click=lambda _, c=cid: change(lambda: store.set_disposition(c, 'verified'), lambda: (refresh_all_views(), notify(f'Moved {c} to Verified'))),
+                                    ).props('outline dense no-caps size=sm color=primary')
                                     ui.button('Resolve', on_click=lambda _, c=cid: change(lambda: store.set_disposition(c, 'resolved'), refresh_all_views)).props('outline dense no-caps size=sm color=positive')
                                     if has_unexcluded_product(item.get('products'), all_rules):
                                         ui.button('Rule', on_click=lambda _, c=cid: open_product_rule_dialog(c)).props('unelevated dense no-caps size=sm color=primary')
@@ -1555,6 +1703,9 @@ def index():
                             else:
                                 ui.label('No product mapping · Manual review required').classes('text-sm font-medium text-amber-900')
 
+                            if state_filter == 'reviewed' and remediation_summary(item):
+                                ui.label('Remediation: ' + remediation_summary(item)).classes('text-xs font-medium text-blue-900')
+
                             desc = ' '.join((item.get('description') or 'No description supplied.').split())
                             ui.label(desc).classes('text-sm text-gray-700 line-clamp-2 break-words')
 
@@ -1569,13 +1720,214 @@ def index():
         show_items()
         return show_items.refresh
 
+    # --- Verified Remediation Tracking Panel ---
+    def verified_panel():
+        page = {'offset': 0}
+        current_csv = {'query': ''}
+
+        with ui.row().classes('w-full bg-white border border-gray-300 rounded-lg px-3 py-2.5 items-center gap-2.5 flex-wrap'):
+            scope = ui.toggle(
+                {'covered': 'Monitored', 'all': 'All'},
+                value='all',
+            ).props('dense no-caps unelevated toggle-color=primary color=grey-3 text-color=grey-10 size=sm')
+            search = ui.input(placeholder='Search verified CVEs…').props('dense outlined clearable').classes('w-52')
+            severity = ui.select(
+                {'': 'All severities', 'CRITICAL': 'Critical', 'HIGH': 'High', 'MEDIUM': 'Medium', 'LOW': 'Low', 'NONE': 'None'},
+                value='',
+            ).props('dense outlined').classes('w-36')
+            f_avail = ui.select(
+                {'': 'All remediation', '__unset__': 'Unassessed', 'patch': 'Patch available', 'workaround': 'Workaround only', 'none': 'None available'},
+                value='',
+            ).props('dense outlined').classes('w-40')
+            f_app = ui.select(
+                {
+                    '': 'All approaches', '__unset__': 'Not chosen',
+                    'patch': 'Patch', 'workaround': 'Workaround',
+                    'compensating_control': 'Compensating control', 'not_used': 'Feature not used',
+                    'mitigated': 'Mitigated (auth/policy)', 'waiting_vendor': 'Waiting on vendor',
+                },
+                value='',
+            ).props('dense outlined').classes('w-44')
+            f_stat = ui.select(
+                {
+                    '': 'All progress', '__unset__': 'Not started',
+                    'investigating': 'Investigating', 'testing': 'Testing',
+                    'deploying': 'Deploying', 'deployed': 'Deployed (rule updated)',
+                    'in_place': 'Mitigated / in place',
+                },
+                value='',
+            ).props('dense outlined').classes('w-44')
+            ui.button('Clear', on_click=lambda: clear_filters()).props('outline dense no-caps size=sm color=grey-8')
+            ui.space()
+            ui.button('Export CSV', icon='download', on_click=lambda: ui.download('/api/export?' + current_csv['query'])).props('outline dense no-caps size=sm color=grey-9')
+
+        def apply_filters() -> None:
+            page['offset'] = 0
+            show_verified.refresh()
+
+        def clear_filters() -> None:
+            search.value = ''
+            severity.value = ''
+            f_avail.value = ''
+            f_app.value = ''
+            f_stat.value = ''
+            apply_filters()
+
+        @ui.refreshable
+        def show_verified() -> None:
+            query = dict(
+                search=search.value or '',
+                severity=severity.value or '',
+                state='verified',
+                scope=scope.value,
+                remediation_available=f_avail.value or '',
+                remediation_approach=f_app.value or '',
+                remediation_status=f_stat.value or '',
+                limit=50,
+                offset=page['offset'],
+            )
+            count_kwargs = {k: v for k, v in query.items() if k not in ('limit', 'offset')}
+            total = store.advisory_count(**count_kwargs)
+            items = store.advisories(**query)
+            current_csv['query'] = urlencode(count_kwargs)
+
+            # Live overview counts for current scope
+            scope_total = store.advisory_count(state='verified', scope=scope.value)
+            unassessed_cnt = store.advisory_count(state='verified', scope=scope.value, remediation_available='__unset__')
+            testing_cnt = store.advisory_count(state='verified', scope=scope.value, remediation_status='testing')
+            deploying_cnt = store.advisory_count(state='verified', scope=scope.value, remediation_status='deploying')
+            in_place_cnt = store.advisory_count(state='verified', scope=scope.value, remediation_status='in_place')
+            no_fix_cnt = store.advisory_count(state='verified', scope=scope.value, remediation_available='none')
+
+            with ui.row().classes('w-full items-center justify-between gap-2 flex-wrap px-1 py-1.5'):
+                with ui.row().classes('items-center gap-2 flex-wrap'):
+                    ui.label(f'{total:,} of {scope_total:,} verified').classes('text-sm font-semibold text-gray-900')
+                    if unassessed_cnt:
+                        ui.label(f'{unassessed_cnt:,} unassessed').classes('text-xs font-semibold px-2 py-0.5 rounded bg-amber-100 text-amber-950')
+                    if testing_cnt or deploying_cnt:
+                        ui.label(f'{testing_cnt:,} testing · {deploying_cnt:,} deploying').classes('text-xs font-semibold px-2 py-0.5 rounded bg-blue-100 text-blue-950')
+                    if in_place_cnt:
+                        ui.label(f'{in_place_cnt:,} mitigated / in place').classes('text-xs font-semibold px-2 py-0.5 rounded bg-emerald-100 text-emerald-950')
+                    if no_fix_cnt:
+                        ui.label(f'{no_fix_cnt:,} no vendor fix').classes('text-xs font-semibold px-2 py-0.5 rounded bg-rose-100 text-rose-950')
+                with ui.row().classes('items-center gap-1.5'):
+                    prev_btn = ui.button('Previous', icon='chevron_left', on_click=lambda: move(-50)).props('outline dense no-caps size=sm color=grey-9')
+                    prev_btn.set_visibility(page['offset'] > 0)
+                    next_btn = ui.button('Next', icon='chevron_right', on_click=lambda: move(50)).props('outline dense no-caps size=sm color=grey-9')
+                    next_btn.set_visibility(page['offset'] + 50 < total)
+
+            if not items:
+                with ui.column().classes('w-full bg-white border border-gray-300 rounded-lg p-8 items-center gap-1'):
+                    ui.label('No verified advisories' if scope_total == 0 else 'No matching verified advisories').classes('text-base font-semibold text-gray-800')
+                    ui.label(
+                        'Click Verify on an Inbox item to track remediation availability, mitigation approach, and deployment progress here.'
+                        if scope_total == 0 else 'Adjust or clear filters above to see your tracked advisories.'
+                    ).classes('text-sm text-gray-600 text-center max-w-lg')
+                return
+
+            all_rules = store.rules_list(include_stats=False)
+            active_rules = [r for r in all_rules if r.get('enabled')]
+            monitored_set = {v['vendor'].casefold() for v in store.coverage()}
+            item_ids = [it['id'] for it in items]
+            covering_map = store.rules_covering_cves(item_ids, active_rules, monitored_set)
+
+            with ui.column().classes('w-full max-w-full bg-white border border-gray-300 rounded-lg divide-y divide-gray-200 gap-0 overflow-hidden'):
+                for item in items:
+                    cid = item['id']
+                    sources = item.get('sources') or 'nvd'
+                    covering = covering_map.get(cid)
+                    with ui.column().classes('w-full max-w-full px-4 py-3 hover:bg-gray-50 transition-colors gap-2 overflow-hidden'):
+                        # Top row: identity + badges on left, actions on right
+                        with ui.row().classes('w-full items-center justify-between gap-2 flex-wrap'):
+                            with ui.row().classes('items-center gap-2 flex-wrap cursor-pointer').on('click', lambda _, it=item: open_detail(it)):
+                                _severity_pill(item.get('severity'), item.get('csaf_severity'))
+                                ui.label(cid).classes('font-mono text-sm font-bold text-gray-900 hover:text-blue-800')
+                                if sources == 'nvd,csaf':
+                                    ui.label('NVD + CSAF').classes('text-xs font-semibold px-2 py-0.5 rounded bg-blue-100 text-blue-900')
+                                elif sources == 'csaf':
+                                    ui.label('CSAF').classes('text-xs font-semibold px-2 py-0.5 rounded bg-orange-100 text-orange-900')
+                                if item.get('changed_since_review'):
+                                    ui.label('Changed since review').classes('text-xs font-semibold px-2 py-0.5 rounded bg-orange-600 text-white')
+                                ui.label(_short_date(item.get('published'))).classes('text-xs font-medium text-gray-600')
+
+                            with ui.row().classes('items-center gap-1.5 flex-wrap'):
+                                ui.button('Resolve', on_click=lambda _, c=cid: change(lambda: store.set_disposition(c, 'resolved'), refresh_all_views)).props('unelevated dense no-caps size=sm color=positive')
+                                ui.button('N/A', on_click=lambda _, c=cid: change(lambda: store.set_disposition(c, 'not_applicable'), refresh_all_views)).props('outline dense no-caps size=sm color=grey-9')
+                                ui.button('Return to Inbox', on_click=lambda _, c=cid: change(lambda: store.set_disposition(c, None), refresh_all_views)).props('outline dense no-caps size=sm color=grey-8')
+                                if has_unexcluded_product(item.get('products'), all_rules):
+                                    ui.button('Rule', on_click=lambda _, c=cid: open_product_rule_dialog(c)).props('outline dense no-caps size=sm color=primary')
+                                ui.button('Details', on_click=lambda _, it=item: open_detail(it)).props('outline dense no-caps size=sm color=grey-8')
+
+                        if covering:
+                            rids_hit, _ = covering
+                            rule_tags = ', '.join(f'#{rid}' for rid in rids_hit)
+                            with ui.row().classes('w-full items-center justify-between gap-2 bg-emerald-50 border border-emerald-300 rounded px-3 py-1.5 flex-wrap'):
+                                ui.label(f'Now covered by your current rules ({rule_tags}) — rule updated after deployment?').classes('text-xs font-semibold text-emerald-950')
+                                ui.button(
+                                    'Mark Deployed & Resolve',
+                                    on_click=lambda _, c=cid: change(
+                                        lambda: (store.set_remediation(c, status='deployed'), store.set_disposition(c, 'resolved')),
+                                        refresh_all_views,
+                                    ),
+                                ).props('unelevated dense no-caps size=xs color=positive')
+
+                        # Summary + description
+                        with ui.column().classes('w-full min-w-0 gap-0.5 cursor-pointer').on('click', lambda _, it=item: open_detail(it)):
+                            if item.get('products'):
+                                ui.label(product_summary(item['products'])).classes('text-sm font-medium text-gray-900 break-words')
+                            desc = ' '.join((item.get('description') or 'No description supplied.').split())
+                            ui.label(desc).classes('text-sm text-gray-700 line-clamp-2 break-words')
+                            if item.get('notes'):
+                                note_preview = ' '.join(item['notes'].split())
+                                ui.label(f'Note: {note_preview}').classes('text-xs font-medium text-amber-950 bg-amber-50 border border-amber-200 rounded px-2 py-1 mt-0.5 line-clamp-2 break-words')
+
+                        # Inline Remediation Tracking Controls (auto-save on change)
+                        with ui.row().classes('w-full items-center gap-2 flex-wrap pt-1'):
+                            s_avail = ui.select(
+                                _REMEDIATION_AVAILABLE_OPTIONS,
+                                value=item.get('remediation_available') or '',
+                                label='Vendor remediation',
+                            ).props('dense outlined bg-color=white').classes('flex-1 min-w-44')
+                            s_app = ui.select(
+                                _REMEDIATION_APPROACH_OPTIONS,
+                                value=item.get('remediation_approach') or '',
+                                label='Approach',
+                            ).props('dense outlined bg-color=white').classes('flex-1 min-w-48')
+                            s_stat = ui.select(
+                                _REMEDIATION_STATUS_OPTIONS,
+                                value=item.get('remediation_status') or '',
+                                label='Progress',
+                            ).props('dense outlined bg-color=white').classes('flex-1 min-w-48')
+
+                            s_avail.on_value_change(lambda e, c=cid: change(lambda: store.set_remediation(c, available=e.value), refresh_all_views))
+                            s_app.on_value_change(lambda e, c=cid: change(lambda: store.set_remediation(c, approach=e.value), refresh_all_views))
+                            s_stat.on_value_change(lambda e, c=cid: change(lambda: store.set_remediation(c, status=e.value), refresh_all_views))
+
+        def move(delta: int) -> None:
+            page['offset'] = max(0, page['offset'] + delta)
+            show_verified.refresh()
+
+        search.on('keydown.enter', lambda: apply_filters())
+        search.on('clear', lambda: apply_filters())
+        severity.on_value_change(lambda _: apply_filters())
+        scope.on_value_change(lambda _: apply_filters())
+        f_avail.on_value_change(lambda _: apply_filters())
+        f_app.on_value_change(lambda _: apply_filters())
+        f_stat.on_value_change(lambda _: apply_filters())
+        show_verified()
+        return show_verified.refresh
+
     # --- Main Page Content (strictly max-w-5xl, never horizontally scrollable) ---
     with ui.tab_panels(tabs, value=inbox_tab).classes('w-full max-w-5xl mx-auto px-4 py-4 bg-transparent'):
         # 1. INBOX
         with ui.tab_panel(inbox_tab).classes('p-0 w-full'):
             inbox_refresh = advisory_panel('inbox')
 
-        # 2. HISTORY
+        # 2. VERIFIED
+        with ui.tab_panel(verified_tab).classes('p-0 w-full'):
+            verified_refresh = verified_panel()
+
+        # 3. HISTORY
         with ui.tab_panel(history_tab).classes('p-0 w-full'):
             with ui.tabs().props('dense no-caps align=left indicator-color=primary active-color=primary').classes('mb-3 text-gray-800') as archived_tabs:
                 auto_filed = ui.tab('Auto-filed')
@@ -1999,6 +2351,8 @@ def index():
         selected = _tab_name(val) or inbox_tab._props['name']
         if selected == inbox_tab._props['name']:
             inbox_refresh()
+        elif selected == verified_tab._props['name']:
+            verified_refresh()
         elif selected == history_tab._props['name']:
             if _tab_name(archived_tabs.value) == completed._props['name']:
                 completed_refresh()

@@ -183,15 +183,62 @@ class AdvisoryTest(unittest.TestCase):
         self.sync(cve)
         app.set_disposition(cve['id'], 'verified')
         app.add_rule('exclude', 'acme', 'router', reason='Not deployed')
-        self.assertEqual(app.advisories()[0]['disposition'], 'verified')
+        self.assertEqual(app.advisories(state='inbox'), [])
+        self.assertEqual(app.advisories(state='verified')[0]['disposition'], 'verified')
+        self.assertEqual(app.advisories(state='verified')[0]['state'], 'verified')
         self.sync(advisory(modified='2026-02-01T00:00:00.000Z'))
-        self.assertEqual(app.advisories()[0]['changed_since_review'], 1)
+        self.assertEqual(app.advisories(state='verified')[0]['changed_since_review'], 1)
         app.set_disposition(cve['id'], 'not_applicable')
         self.assertEqual(app.advisories(state='reviewed')[0]['disposition'], 'not_applicable')
         app.set_disposition(cve['id'], 'resolved')
         self.assertEqual(app.advisories(state='reviewed')[0]['disposition'], 'resolved')
         app.set_disposition(cve['id'], None)
         self.assertEqual(app.advisories(state='auto_archived')[0]['disposition'], None)
+
+    def test_verified_remediation_tracking_filters_csv_and_rule_coverage(self):
+        cve1 = advisory(ident='CVE-2026-8001', matches=[match('router', versionStartIncluding='1.0', versionEndExcluding='2.0')])
+        cve2 = advisory(ident='CVE-2026-8002', matches=[match('switch', versionStartIncluding='1.0', versionEndExcluding='2.0')])
+        self.sync(cve1, cve2)
+        app.set_disposition('CVE-2026-8001', 'verified')
+        app.set_disposition('CVE-2026-8002', 'verified')
+        # Verified items move out of Inbox into Verified.
+        self.assertEqual(app.advisory_count(state='inbox'), 0)
+        self.assertEqual(app.advisory_count(state='verified'), 2)
+
+        # Track patch progress on cve1 and compensating control on cve2.
+        res = app.set_remediation('CVE-2026-8001', available='patch', approach='patch', status='testing')
+        self.assertEqual(res, {'remediation_available': 'patch', 'remediation_approach': 'patch', 'remediation_status': 'testing'})
+        # Partial update only modifies the specified field.
+        res2 = app.set_remediation('CVE-2026-8001', status='deploying')
+        self.assertEqual(res2, {'remediation_available': 'patch', 'remediation_approach': 'patch', 'remediation_status': 'deploying'})
+        app.set_remediation('CVE-2026-8002', available='none', approach='compensating_control', status='in_place')
+
+        # Validation rejects invalid choices.
+        with self.assertRaises(ValueError):
+            app.set_remediation('CVE-2026-8001', available='bogus')
+        with self.assertRaises(ValueError):
+            app.set_remediation('CVE-2026-8001', approach='bogus')
+        with self.assertRaises(ValueError):
+            app.set_remediation('CVE-2026-8001', status='bogus')
+
+        # Filtering on remediation fields works accurately.
+        self.assertEqual([r['id'] for r in app.advisories(state='verified', remediation_available='patch')], ['CVE-2026-8001'])
+        self.assertEqual([r['id'] for r in app.advisories(state='verified', remediation_approach='compensating_control')], ['CVE-2026-8002'])
+        self.assertEqual([r['id'] for r in app.advisories(state='verified', remediation_status='deploying')], ['CVE-2026-8001'])
+        self.assertEqual(app.advisory_count(state='verified', remediation_available='__unset__'), 0)
+
+        # Updating deployed rule after patching detects that cve1 is now covered while keeping it in Verified until resolved.
+        rid = app.add_rule('deployed', 'acme', 'router', minimum_version='2.0')
+        covering = app.rules_covering_cves(['CVE-2026-8001', 'CVE-2026-8002'])
+        self.assertIn('CVE-2026-8001', covering)
+        self.assertEqual(covering['CVE-2026-8001'][0], [rid])
+        self.assertNotIn('CVE-2026-8002', covering)
+
+        # CSV export includes remediation columns.
+        csv_text = app.export_csv(state='verified')
+        self.assertIn('Remediation Available,Remediation Approach,Remediation Progress', csv_text)
+        self.assertIn('patch,patch,deploying', csv_text)
+        self.assertIn('none,compensating_control,in_place', csv_text)
 
 
     def test_baseline_only_archives_below_boundary_and_manual_wins(self):

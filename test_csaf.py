@@ -501,10 +501,11 @@ class CsafTest(unittest.TestCase):
             db.execute("INSERT INTO csaf_document_cves(doc_id,cve_id) VALUES (?,'RHSA-2026:7777')", (cur.lastrowid,))
         app.set_disposition('RHSA-2026:7777', 'verified')
         app.reconcile_csaf()
-        inbox = app.advisories(state='inbox')
-        self.assertEqual([item['id'] for item in inbox], ['CVE-2026-0001'])
-        self.assertEqual(inbox[0]['disposition'], 'verified')
-        self.assertIsNone(inbox[0]['rule_ids'])
+        self.assertEqual(app.advisories(state='inbox'), [])
+        verified = app.advisories(state='verified')
+        self.assertEqual([item['id'] for item in verified], ['CVE-2026-0001'])
+        self.assertEqual(verified[0]['disposition'], 'verified')
+        self.assertIsNone(verified[0]['rule_ids'])
         self.assertEqual(app.advisory_count(state='auto_archived'), 0)
 
     def test_csaf_tracking_id_collision_with_nvd_cve_does_not_overwrite_nvd(self):

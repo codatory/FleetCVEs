@@ -66,9 +66,21 @@ class WebApiTest(unittest.TestCase):
         self.assertEqual(self.client.put('/api/advisories/CVE-9999-0000/notes', json={'notes': 'x'}).status_code, 404)
         self.assertEqual(self.client.put('/api/advisories/CVE-2026-1234/disposition', json={'disposition': 'verified'}).status_code, 200)
         self.assertEqual(self.client.put('/api/advisories/CVE-2026-1234/disposition', json={'disposition': 'bogus'}).status_code, 400)
-        items = self.client.get('/api/advisories?state=verified').json()
+        self.assertEqual(self.client.get('/api/advisories/count?state=inbox').json(), {'total': 0})
+        self.assertEqual(
+            self.client.put('/api/advisories/CVE-2026-1234/remediation', json={'available': 'patch', 'approach': 'patch', 'status': 'testing'}).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.put('/api/advisories/CVE-2026-1234/remediation', json={'status': 'bogus'}).status_code,
+            400,
+        )
+        items = self.client.get('/api/advisories?state=verified&remediation_status=testing').json()
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]['notes'], 'triaged')
+        self.assertEqual(items[0]['remediation_available'], 'patch')
+        self.assertEqual(items[0]['remediation_approach'], 'patch')
+        self.assertEqual(items[0]['remediation_status'], 'testing')
         self.assertEqual(self.client.get('/api/advisories/CVE-2026-1234/csaf').json(), [])
 
     def test_rules_coverage_and_csaf_provider_crud(self):

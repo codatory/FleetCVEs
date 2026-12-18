@@ -48,7 +48,11 @@ from rules import (
 
 DB_PATH = Path(os.environ.get('FLEETCVES_DB', 'fleetcves.sqlite3'))
 NVD_BASE = os.environ.get('NVD_API_BASE', 'https://services.nvd.nist.gov/rest/json').rstrip('/')
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+REMEDIATION_AVAILABLE = ('patch', 'workaround', 'none')
+REMEDIATION_APPROACH = ('patch', 'workaround', 'compensating_control', 'not_used', 'mitigated', 'waiting_vendor')
+REMEDIATION_STATUS = ('investigating', 'testing', 'deploying', 'deployed', 'in_place')
+_UNSET = object()
 log = logging.getLogger(__name__)
 _request_lock = threading.Lock()
 _sync_lock = threading.Lock()
@@ -509,6 +513,18 @@ def _migrate_v1_to_v2(db: sqlite3.Connection) -> None:
     _seed_bundled_aliases(db)
 
 
+def _migrate_v2_to_v3(db: sqlite3.Connection) -> None:
+    """Add remediation availability, approach, and progress tracking columns to triage."""
+    log.info('Migrating database schema from v2 to v3')
+    cols = _table_columns(db, 'triage')
+    if 'remediation_available' not in cols:
+        db.execute('ALTER TABLE triage ADD COLUMN remediation_available TEXT')
+    if 'remediation_approach' not in cols:
+        db.execute('ALTER TABLE triage ADD COLUMN remediation_approach TEXT')
+    if 'remediation_status' not in cols:
+        db.execute('ALTER TABLE triage ADD COLUMN remediation_status TEXT')
+
+
 def initialize() -> None:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=30, isolation_level=None)
@@ -547,6 +563,9 @@ def initialize() -> None:
                         conn.execute("INSERT OR IGNORE INTO metadata(key, value) VALUES ('enrich_csaf_v2_done', '1')")
                         conn.execute("INSERT OR IGNORE INTO metadata(key, value) VALUES ('csaf_version_envelopes_v2', '1')")
                     version = 2
+                if version == 2:
+                    _migrate_v2_to_v3(conn)
+                    version = 3
                 violations = conn.execute('PRAGMA foreign_key_check').fetchall()
                 if violations:
                     raise RuntimeError(f'Foreign key check failed during schema migration: {dict(violations[0])}')
@@ -1251,29 +1270,47 @@ def sync_csaf_provider(provider, on_progress=None):
 
 
 def _copy_manual_triage(db, source, cve):
-    """Copy manual notes and disposition from a retired CSAF-only record onto an NVD record."""
+    """Copy manual notes, disposition, and remediation tracking from a retired CSAF-only record onto an NVD record."""
     if not source:
         return
     src_notes = (source['notes'] or '').strip()
     has_manual_disp = bool(source['disposition'] or source['completed_at'])
-    if not src_notes and not has_manual_disp:
+    has_remediation = bool(source['remediation_available'] or source['remediation_approach'] or source['remediation_status'])
+    if not src_notes and not has_manual_disp and not has_remediation:
         return
-    target = db.execute('SELECT notes,disposition,completed_at FROM triage WHERE cve_id=?', (cve,)).fetchone()
+    target = db.execute(
+        'SELECT notes,disposition,completed_at,remediation_available,remediation_approach,remediation_status FROM triage WHERE cve_id=?',
+        (cve,),
+    ).fetchone()
     tgt_notes = (target['notes'] or '').strip() if target else ''
     tgt_has_disp = bool(target and (target['disposition'] or target['completed_at']))
     combined_notes = tgt_notes
     if src_notes and src_notes not in tgt_notes:
         combined_notes = f'{tgt_notes}\n{src_notes}'.strip() if tgt_notes else src_notes
+    rem_avail = (target['remediation_available'] if target and target['remediation_available'] else source['remediation_available'])
+    rem_app = (target['remediation_approach'] if target and target['remediation_approach'] else source['remediation_approach'])
+    rem_stat = (target['remediation_status'] if target and target['remediation_status'] else source['remediation_status'])
     if has_manual_disp and not tgt_has_disp:
-        db.execute('''INSERT INTO triage(cve_id,notes,disposition,completed_at,reviewed_modified,rule_ids,reason,evaluated_at)
-            VALUES (?,?,?,?,?,NULL,NULL,NULL) ON CONFLICT(cve_id) DO UPDATE SET
+        db.execute('''INSERT INTO triage(
+                cve_id,notes,disposition,completed_at,reviewed_modified,rule_ids,reason,evaluated_at,
+                remediation_available,remediation_approach,remediation_status)
+            VALUES (?,?,?,?,?,NULL,NULL,NULL,?,?,?) ON CONFLICT(cve_id) DO UPDATE SET
             notes=excluded.notes,disposition=excluded.disposition,completed_at=excluded.completed_at,
-            reviewed_modified=excluded.reviewed_modified,rule_ids=NULL,reason=NULL,evaluated_at=NULL''',
-            (cve, combined_notes, source['disposition'], source['completed_at'], source['reviewed_modified']))
+            reviewed_modified=excluded.reviewed_modified,rule_ids=NULL,reason=NULL,evaluated_at=NULL,
+            remediation_available=excluded.remediation_available,
+            remediation_approach=excluded.remediation_approach,
+            remediation_status=excluded.remediation_status''',
+            (cve, combined_notes, source['disposition'], source['completed_at'], source['reviewed_modified'],
+             rem_avail, rem_app, rem_stat))
         db.execute('DELETE FROM triage_rules WHERE cve_id=?', (cve,))
-    elif combined_notes != tgt_notes:
-        db.execute('''INSERT INTO triage(cve_id,notes) VALUES (?,?)
-            ON CONFLICT(cve_id) DO UPDATE SET notes=excluded.notes''', (cve, combined_notes))
+    elif combined_notes != tgt_notes or has_remediation:
+        db.execute('''INSERT INTO triage(cve_id,notes,remediation_available,remediation_approach,remediation_status)
+            VALUES (?,?,?,?,?) ON CONFLICT(cve_id) DO UPDATE SET
+            notes=excluded.notes,
+            remediation_available=COALESCE(triage.remediation_available, excluded.remediation_available),
+            remediation_approach=COALESCE(triage.remediation_approach, excluded.remediation_approach),
+            remediation_status=COALESCE(triage.remediation_status, excluded.remediation_status)''',
+            (cve, combined_notes, rem_avail, rem_app, rem_stat))
 
 
 def _retire_csaf_only_record(db, owner, target_cves, active):
@@ -1281,7 +1318,10 @@ def _retire_csaf_only_record(db, owner, target_cves, active):
     row = db.execute("SELECT sources FROM cves WHERE id=?", (owner,)).fetchone()
     if not row or row['sources'] != 'csaf':
         return
-    source = db.execute('SELECT notes,disposition,completed_at,reviewed_modified FROM triage WHERE cve_id=?', (owner,)).fetchone()
+    source = db.execute(
+        'SELECT notes,disposition,completed_at,reviewed_modified,remediation_available,remediation_approach,remediation_status FROM triage WHERE cve_id=?',
+        (owner,),
+    ).fetchone()
     for cve in target_cves:
         if cve != owner:
             _copy_manual_triage(db, source, cve)
@@ -2469,7 +2509,7 @@ def vendor_products(vendor: str) -> list[dict[str, Any]]:
         vendor_rules = [dict(r) for r in db.execute('SELECT * FROM rules WHERE vendor=? ORDER BY id', (vendor,))]
         stats = db.execute('''SELECT ap.product,
                 COUNT(*) AS cve_count,
-                SUM(CASE WHEN t.completed_at IS NULL AND t.rule_ids IS NULL THEN 1 ELSE 0 END) AS inbox_count
+                SUM(CASE WHEN t.completed_at IS NULL AND t.rule_ids IS NULL AND (t.disposition IS NULL OR t.disposition != 'verified') THEN 1 ELSE 0 END) AS inbox_count
             FROM advisory_products ap
             LEFT JOIN triage t ON t.cve_id=ap.cve_id
             WHERE ap.vendor=?
@@ -2527,16 +2567,74 @@ def delete_rule(ident):
         reevaluate(db, rule['vendor'], rule['product'], active, monitored, v_aliases, p_aliases, checked)
 
 
+def _clean_triage_choice(value: Any, allowed: tuple[str, ...], label: str) -> str | None:
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    if not cleaned:
+        return None
+    if cleaned not in allowed:
+        raise ValueError(f'Unknown {label}: {cleaned!r}')
+    return cleaned
+
+
 def set_notes(cve_id: str, notes: str) -> None:
     with database() as db:
         if not db.execute('SELECT 1 FROM cves WHERE id=?', (cve_id,)).fetchone():
             raise ValueError('Advisory not found')
         if not notes:
-            row = db.execute('SELECT completed_at,disposition,rule_ids FROM triage WHERE cve_id=?', (cve_id,)).fetchone()
-            if row and row['completed_at'] is None and row['disposition'] is None and row['rule_ids'] is None:
+            row = db.execute(
+                '''SELECT completed_at,disposition,rule_ids,
+                          remediation_available,remediation_approach,remediation_status
+                   FROM triage WHERE cve_id=?''',
+                (cve_id,),
+            ).fetchone()
+            if (row and row['completed_at'] is None and row['disposition'] is None and row['rule_ids'] is None
+                    and not row['remediation_available'] and not row['remediation_approach'] and not row['remediation_status']):
                 db.execute('DELETE FROM triage WHERE cve_id=?', (cve_id,))
                 return
         db.execute('INSERT INTO triage(cve_id,notes) VALUES (?,?) ON CONFLICT(cve_id) DO UPDATE SET notes=excluded.notes', (cve_id, notes))
+
+
+def set_remediation(
+    cve_id: str,
+    available: Any = _UNSET,
+    approach: Any = _UNSET,
+    status: Any = _UNSET,
+) -> dict[str, str]:
+    """Update remediation availability, approach, and/or progress for an advisory."""
+    norm_avail = _clean_triage_choice(available, REMEDIATION_AVAILABLE, 'remediation availability') if available is not _UNSET else _UNSET
+    norm_app = _clean_triage_choice(approach, REMEDIATION_APPROACH, 'remediation approach') if approach is not _UNSET else _UNSET
+    norm_stat = _clean_triage_choice(status, REMEDIATION_STATUS, 'remediation status') if status is not _UNSET else _UNSET
+    with database() as db:
+        if not db.execute('SELECT 1 FROM cves WHERE id=?', (cve_id,)).fetchone():
+            raise ValueError('Advisory not found')
+        row = db.execute(
+            '''SELECT notes,completed_at,disposition,rule_ids,
+                      remediation_available,remediation_approach,remediation_status
+               FROM triage WHERE cve_id=?''',
+            (cve_id,),
+        ).fetchone()
+        new_avail = (row['remediation_available'] if row else None) if norm_avail is _UNSET else norm_avail
+        new_app = (row['remediation_approach'] if row else None) if norm_app is _UNSET else norm_app
+        new_stat = (row['remediation_status'] if row else None) if norm_stat is _UNSET else norm_stat
+        if (row and not (row['notes'] or '') and row['completed_at'] is None and row['disposition'] is None
+                and row['rule_ids'] is None and not new_avail and not new_app and not new_stat):
+            db.execute('DELETE FROM triage WHERE cve_id=?', (cve_id,))
+        elif row is not None or new_avail or new_app or new_stat:
+            db.execute(
+                '''INSERT INTO triage(cve_id,remediation_available,remediation_approach,remediation_status)
+                   VALUES (?,?,?,?) ON CONFLICT(cve_id) DO UPDATE SET
+                   remediation_available=excluded.remediation_available,
+                   remediation_approach=excluded.remediation_approach,
+                   remediation_status=excluded.remediation_status''',
+                (cve_id, new_avail, new_app, new_stat),
+            )
+        return {
+            'remediation_available': new_avail or '',
+            'remediation_approach': new_app or '',
+            'remediation_status': new_stat or '',
+        }
 
 
 def set_disposition(cve_id, disposition):
@@ -2568,7 +2666,18 @@ def _triage_join(state: str) -> str:
     )
 
 
-def _where(search='', vendor='', product='', severity='', state='inbox', scope='all', source=''):
+def _where(
+    search='',
+    vendor='',
+    product='',
+    severity='',
+    state='inbox',
+    scope='all',
+    source='',
+    remediation_available='',
+    remediation_approach='',
+    remediation_status='',
+):
     clause: list[str] = []
     params: list[Any] = []
     if search:
@@ -2595,7 +2704,7 @@ def _where(search='', vendor='', product='', severity='', state='inbox', scope='
         else:
             raise ValueError('Unknown source')
     states: dict[str, str | None] = {
-        'inbox': 't.completed_at IS NULL AND t.rule_ids IS NULL',
+        'inbox': "t.completed_at IS NULL AND t.rule_ids IS NULL AND (t.disposition IS NULL OR t.disposition != 'verified')",
         'verified': "t.disposition='verified'",
         'reviewed': 't.completed_at IS NOT NULL',
         'auto_archived': 't.completed_at IS NULL AND t.rule_ids IS NOT NULL',
@@ -2606,6 +2715,18 @@ def _where(search='', vendor='', product='', severity='', state='inbox', scope='
     state_clause = states[state]
     if state_clause:
         clause.append(state_clause)
+    for col, val, allowed, label in (
+        ('t.remediation_available', remediation_available, REMEDIATION_AVAILABLE, 'remediation availability'),
+        ('t.remediation_approach', remediation_approach, REMEDIATION_APPROACH, 'remediation approach'),
+        ('t.remediation_status', remediation_status, REMEDIATION_STATUS, 'remediation status'),
+    ):
+        if val == '__unset__':
+            clause.append(f"({col} IS NULL OR {col} = '')")
+        elif val:
+            if val not in allowed:
+                raise ValueError(f'Unknown {label}')
+            clause.append(f'{col}=?')
+            params.append(val)
     scopes = {
         'all': None,
         'covered': 'c.id IN (SELECT ap.cve_id FROM advisory_products ap JOIN coverage v ON v.vendor=ap.vendor)',
@@ -2619,14 +2740,44 @@ def _where(search='', vendor='', product='', severity='', state='inbox', scope='
     return (' AND '.join(clause) if clause else '1=1'), params
 
 
-def advisory_count(search='', vendor='', product='', severity='', state='inbox', scope='all', source=''):
-    where, params = _where(search, vendor, product, severity, state, scope, source)
+def advisory_count(
+    search='',
+    vendor='',
+    product='',
+    severity='',
+    state='inbox',
+    scope='all',
+    source='',
+    remediation_available='',
+    remediation_approach='',
+    remediation_status='',
+):
+    where, params = _where(
+        search, vendor, product, severity, state, scope, source,
+        remediation_available, remediation_approach, remediation_status,
+    )
     join = _triage_join(state)
     return rows(f'SELECT COUNT(*) AS total FROM cves c {join} WHERE {where}', params)[0]['total']  # noqa: S608
 
 
-def advisories(search='', vendor='', product='', severity='', state='inbox', limit=50, offset=0, scope='all', source=''):
-    where, params = _where(search, vendor, product, severity, state, scope, source)
+def advisories(
+    search='',
+    vendor='',
+    product='',
+    severity='',
+    state='inbox',
+    limit=50,
+    offset=0,
+    scope='all',
+    source='',
+    remediation_available='',
+    remediation_approach='',
+    remediation_status='',
+):
+    where, params = _where(
+        search, vendor, product, severity, state, scope, source,
+        remediation_available, remediation_approach, remediation_status,
+    )
     join = _triage_join(state)
     return rows(f'''SELECT c.id,c.description,c.severity,c.published,c.modified,c.products,c.sources,
         CASE WHEN c.sources != 'nvd' THEN
@@ -2645,15 +2796,48 @@ def advisories(search='', vendor='', product='', severity='', state='inbox', lim
                       d.current_release DESC LIMIT 1)
         ELSE NULL END AS csaf_severity,
         CASE WHEN t.completed_at IS NOT NULL THEN 'reviewed'
+             WHEN t.disposition = 'verified' THEN 'verified'
              WHEN t.rule_ids IS NOT NULL THEN 'auto_archived' ELSE 'inbox' END AS state,
         CASE WHEN t.completed_at IS NOT NULL AND t.disposition IS NULL THEN 'completed'
              ELSE t.disposition END AS disposition,
         COALESCE(t.notes,'') AS notes,t.completed_at,t.reviewed_modified,t.rule_ids,
         t.reason,t.evaluated_at,
+        COALESCE(t.remediation_available,'') AS remediation_available,
+        COALESCE(t.remediation_approach,'') AS remediation_approach,
+        COALESCE(t.remediation_status,'') AS remediation_status,
         CASE WHEN t.reviewed_modified IS NOT NULL AND c.modified != t.reviewed_modified THEN 1 ELSE 0 END AS changed_since_review
         FROM cves c {join} WHERE {where}
         ORDER BY c.published DESC,c.id DESC LIMIT ? OFFSET ?''',  # noqa: S608
         (*params, min(max(int(limit), 1), 5000), max(int(offset), 0)))
+
+
+def rules_covering_cves(
+    cve_ids: list[str],
+    active_rules: list[dict[str, Any]] | None = None,
+    monitored: set[str] | None = None,
+) -> dict[str, tuple[list[int], str]]:
+    """Read-only check of which advisories (e.g. Verified) are now covered by current active rules."""
+    if not cve_ids:
+        return {}
+    covered: dict[str, tuple[list[int], str]] = {}
+    placeholders = ','.join('?' for _ in cve_ids)
+    with database() as db:
+        active = _enabled(db) if active_rules is None else active_rules
+        if not active:
+            return {}
+        monitored_set = _monitored(db) if monitored is None else monitored
+        v_aliases = _approved_vendor_aliases(db)
+        p_aliases = _approved_product_aliases(db)
+        for row in db.execute(
+            f'''SELECT c.id, r.raw FROM cves c
+                LEFT JOIN advisory_raw r ON r.cve_id=c.id
+                WHERE c.id IN ({placeholders})''',  # noqa: S608
+            cve_ids,
+        ):
+            res = _evaluate(db, row['id'], row['raw'], active, monitored_set, v_aliases, p_aliases)
+            if res:
+                covered[row['id']] = res
+    return covered
 
 def advisory_detail(cve_id: str) -> dict[str, Any]:
     data = rows('''SELECT c.id, r.raw FROM cves c
@@ -2825,26 +3009,47 @@ def compact_database(drop_legacy: bool = False) -> tuple[int, int]:
     return size_before, size_after
 
 
-def iter_export_csv(search='', vendor='', product='', severity='', state='all', scope='all', source=''):
+def iter_export_csv(
+    search='',
+    vendor='',
+    product='',
+    severity='',
+    state='all',
+    scope='all',
+    source='',
+    remediation_available='',
+    remediation_approach='',
+    remediation_status='',
+):
     """Yield CSV chunks in batches so large exports can be streamed without buffering all rows."""
     # Validate filter arguments eagerly before emitting the header row.
-    _where(search, vendor, product, severity, state, scope, source)
+    _where(
+        search, vendor, product, severity, state, scope, source,
+        remediation_available, remediation_approach, remediation_status,
+    )
     header_stream = io.StringIO()
     csv.writer(header_stream).writerow((
-        'CVE', 'Source', 'Severity', 'Published', 'Modified', 'Vendor/Product', 'State', 'Disposition',
+        'CVE', 'Source', 'Severity', 'Vendor Severity', 'Published', 'Modified', 'Vendor/Product', 'State',
+        'Disposition', 'Remediation Available', 'Remediation Approach', 'Remediation Progress',
         'Automatic rule IDs', 'Automatic reason', 'Notes', 'Completed'))
     yield header_stream.getvalue()
     offset = 0
     while True:
-        batch = advisories(search, vendor, product, severity, state, 5000, offset, scope, source)
+        batch = advisories(
+            search, vendor, product, severity, state, 5000, offset, scope, source,
+            remediation_available, remediation_approach, remediation_status,
+        )
         if not batch:
             break
         chunk = io.StringIO()
         writer = csv.writer(chunk)
         for item in batch:
-            fields = (item['id'], item['sources'], item['severity'], item['published'], item['modified'],
-                      item['products'], item['state'], item['disposition'], item['rule_ids'], item['reason'],
-                      item['notes'], item['completed_at'])
+            fields = (
+                item['id'], item['sources'], item['severity'], item['csaf_severity'], item['published'],
+                item['modified'], item['products'], item['state'], item['disposition'],
+                item['remediation_available'], item['remediation_approach'], item['remediation_status'],
+                item['rule_ids'], item['reason'], item['notes'], item['completed_at'],
+            )
             writer.writerow([_csv_safe(field) for field in fields])
         yield chunk.getvalue()
         offset += len(batch)
@@ -2852,8 +3057,22 @@ def iter_export_csv(search='', vendor='', product='', severity='', state='all', 
             break
 
 
-def export_csv(search='', vendor='', product='', severity='', state='all', scope='all', source=''):
-    return ''.join(iter_export_csv(search, vendor, product, severity, state, scope, source))
+def export_csv(
+    search='',
+    vendor='',
+    product='',
+    severity='',
+    state='all',
+    scope='all',
+    source='',
+    remediation_available='',
+    remediation_approach='',
+    remediation_status='',
+):
+    return ''.join(iter_export_csv(
+        search, vendor, product, severity, state, scope, source,
+        remediation_available, remediation_approach, remediation_status,
+    ))
 
 
 def _csv_safe(value):
