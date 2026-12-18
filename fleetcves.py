@@ -1026,16 +1026,22 @@ def compact_database(drop_legacy: bool = False) -> tuple[int, int]:
     size_before = DB_PATH.stat().st_size if DB_PATH.exists() else 0
     with database() as db:
         db.execute("DELETE FROM triage WHERE notes='' AND completed_at IS NULL AND disposition IS NULL AND rule_ids IS NULL")
-        for table, pk in (('cves', 'id'), ('csaf_documents', 'id')):
-            while True:
-                batch = db.execute(f"SELECT {pk}, raw FROM {table} WHERE typeof(raw) = 'text' LIMIT 2000").fetchall()  # noqa: S608
+    for table, pk, start_pk in (('cves', 'id', ''), ('csaf_documents', 'id', 0)):
+        last_pk: Any = start_pk
+        while True:
+            with database() as db:
+                batch = db.execute(
+                    f'SELECT {pk}, raw FROM {table} WHERE {pk} > ? ORDER BY {pk} LIMIT 2000',  # noqa: S608
+                    (last_pk,),
+                ).fetchall()
                 if not batch:
                     break
-                db.executemany(
-                    f'UPDATE {table} SET raw=? WHERE {pk}=?',  # noqa: S608
-                    ((_pack_raw(row['raw']), row[pk]) for row in batch),
-                )
-        if drop_legacy:
+                last_pk = batch[-1][pk]
+                updates = [(_pack_raw(row['raw']), row[pk]) for row in batch if isinstance(row['raw'], str)]
+                if updates:
+                    db.executemany(f'UPDATE {table} SET raw=? WHERE {pk}=?', updates)  # noqa: S608
+    if drop_legacy:
+        with database() as db:
             for legacy in ('cpes', 'findings', 'statuses'):
                 db.execute(f'DROP TABLE IF EXISTS {legacy}')
     # VACUUM cannot run inside an active transaction.
