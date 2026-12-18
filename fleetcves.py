@@ -1,4 +1,4 @@
-"""Local NVD advisory inbox; run `python -m fleetcves --help`."""
+"""Local advisory inbox (NVD + CSAF); run `python -m fleetcves --help`."""
 import argparse
 import csv
 import fcntl
@@ -12,10 +12,11 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urljoin
 from urllib.request import HTTPError, Request, urlopen
 
-from rules import _version, _vulnerable_matches, evaluate
+import csaf
+from rules import _csaf_affected_products, _version, _vulnerable_matches, evaluate, evaluate_csaf
 
 DB_PATH = Path(os.environ.get('FLEETCVES_DB', 'fleetcves.sqlite3'))
 NVD_BASE = os.environ.get('NVD_API_BASE', 'https://services.nvd.nist.gov/rest/json').rstrip('/')
@@ -62,6 +63,8 @@ def initialize():
             db.execute('ALTER TABLE cves ADD COLUMN raw TEXT')
         if 'products' not in columns:
             db.execute("ALTER TABLE cves ADD COLUMN products TEXT NOT NULL DEFAULT ''")
+        if 'sources' not in columns:
+            db.execute("ALTER TABLE cves ADD COLUMN sources TEXT NOT NULL DEFAULT 'nvd'")
         db.execute('CREATE TABLE IF NOT EXISTS coverage (vendor TEXT PRIMARY KEY COLLATE NOCASE)')
         db.execute('''CREATE TABLE IF NOT EXISTS rules (
             id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('exclude','baseline')),
@@ -100,6 +103,16 @@ def initialize():
             reason TEXT, evaluated_at TEXT)''')
         if 'disposition' not in {row['name'] for row in db.execute('PRAGMA table_info(triage)')}:
             db.execute('ALTER TABLE triage ADD COLUMN disposition TEXT')
+        db.execute('''CREATE TABLE IF NOT EXISTS csaf_providers (
+            id INTEGER PRIMARY KEY, name TEXT NOT NULL, base_url TEXT NOT NULL UNIQUE,
+            enabled INTEGER NOT NULL DEFAULT 1, poll_interval INTEGER NOT NULL DEFAULT 21600,
+            last_sync_at TEXT, last_error TEXT, checkpoint TEXT)''')
+        db.execute('''CREATE TABLE IF NOT EXISTS csaf_documents (
+            tracking_id TEXT PRIMARY KEY, provider_id INTEGER REFERENCES csaf_providers(id),
+            cve_id TEXT REFERENCES cves(id), cve_ids TEXT NOT NULL DEFAULT '[]', raw TEXT,
+            status TEXT, title TEXT, publisher TEXT, initial_release TEXT, current_release TEXT,
+            severity TEXT, url TEXT, synced_at TEXT)''')
+        db.execute('CREATE INDEX IF NOT EXISTS csaf_documents_cve ON csaf_documents(cve_id)')
         # Older databases placed user statuses on CPE/CVE edges. Copy them once onto
         # the durable advisory, without deleting the original tables or asserting a patch.
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='findings'").fetchone():
@@ -177,11 +190,36 @@ def _enabled(db):
     return [dict(row) for row in db.execute('SELECT * FROM rules WHERE enabled=1 ORDER BY id')]
 
 
+def _evaluate(db, ident, raw, rules):
+    """Dispatch automatic filing on the stored record's shape.
+
+    CSAF records use the CSAF engine. NVD configurations remain authoritative for
+    merged records; only an NVD record without configurations falls back to linked
+    CSAF evidence, and then only when every non-superseded document agrees.
+    """
+    document = json.loads(raw) if raw else None
+    if isinstance(document, dict) and 'document' in document:
+        return evaluate_csaf(document, rules)
+    if not isinstance(document, dict):
+        return None
+    result = evaluate(document, rules)
+    if result is None and not document.get('configurations'):
+        documents = [json.loads(row[0]) for row in db.execute(
+            "SELECT raw FROM csaf_documents WHERE cve_id=? AND raw IS NOT NULL AND (status IS NULL OR status != 'superseded')",
+            (ident,))]
+        results = [evaluate_csaf(item, rules) for item in documents]
+        if results and all(item is not None for item in results):
+            ids = sorted({rule_id for item in results for rule_id in item[0]})
+            reason = '; '.join(dict.fromkeys(part for item in results for part in item[1].split('; ')))
+            return ids, reason
+    return result
+
+
 def _decision(db, ident, raw, rules):
     record = db.execute('SELECT completed_at,disposition FROM triage WHERE cve_id=?', (ident,)).fetchone()
     if record and (record['completed_at'] or record['disposition'] == 'verified'):
         return
-    result = evaluate(json.loads(raw), rules) if raw else None
+    result = _evaluate(db, ident, raw, rules)
     ids, reason = result if result else (None, None)
     db.execute('''INSERT INTO triage(cve_id,rule_ids,reason,evaluated_at) VALUES (?,?,?,?)
         ON CONFLICT(cve_id) DO UPDATE SET rule_ids=excluded.rule_ids,
@@ -231,11 +269,13 @@ def sync_advisories(on_progress=None):
                             VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
                             description=excluded.description,severity=excluded.severity,
                             published=excluded.published,modified=excluded.modified,
-                            raw=excluded.raw,products=excluded.products''',
+                            raw=excluded.raw,products=excluded.products,
+                            sources=CASE WHEN cves.sources='csaf' THEN 'nvd,csaf' ELSE cves.sources END''',
                             (ident, description, severity, cve.get('published'), cve.get('lastModified'), raw,
                              ', '.join(f'{v}/{p}' for v, p in matches)))
                         db.execute('DELETE FROM advisory_products WHERE cve_id=?', (ident,))
                         db.executemany('INSERT OR IGNORE INTO advisory_products VALUES (?,?,?)', ((ident, v, p) for v, p in matches))
+                        _reindex_csaf_products(db, ident)
                         _decision(db, ident, raw, active)
                     if not start:
                         db.execute("INSERT INTO metadata VALUES ('advisory_crawl_started', ?) ON CONFLICT(key) DO NOTHING", (crawl_started,))
@@ -263,6 +303,257 @@ def sync_advisories(on_progress=None):
                 start = window_end - timedelta(seconds=1)
         log.info('NVD sync complete (%s records processed this run)', total)
         return total
+
+
+def _csaf_pairs(document):
+    """Rule-matchable vendor/product pairs a CSAF document marks as known-affected."""
+    return sorted({(entry['vendor'], entry['product']) for entry in _csaf_affected_products(document)
+                   if entry['vendor'] and entry['product']})
+
+
+def _refresh_products_text(db, ident):
+    pairs = [f"{row['vendor']}/{row['product']}" for row in db.execute(
+        'SELECT vendor,product FROM advisory_products WHERE cve_id=? ORDER BY vendor,product', (ident,))]
+    db.execute('UPDATE cves SET products=? WHERE id=?', (', '.join(pairs), ident))
+
+
+def _reindex_csaf_products(db, ident):
+    """Keep vendor/product pairs contributed by linked CSAF documents after an NVD reindex."""
+    if not db.execute('SELECT 1 FROM csaf_documents WHERE cve_id=? LIMIT 1', (ident,)).fetchone():
+        return
+    for (raw,) in db.execute('SELECT raw FROM csaf_documents WHERE cve_id=? AND raw IS NOT NULL', (ident,)):
+        try:
+            document = json.loads(raw)
+        except ValueError:
+            continue
+        pairs = _csaf_pairs(document)
+        if pairs:
+            db.executemany('INSERT OR IGNORE INTO advisory_products VALUES (?,?,?)', ((ident, v, p) for v, p in pairs))
+    _refresh_products_text(db, ident)
+
+
+def csaf_providers():
+    return rows('''SELECT p.*, (SELECT COUNT(*) FROM csaf_documents d WHERE d.provider_id=p.id) AS document_count
+        FROM csaf_providers p ORDER BY p.id''')
+
+
+def add_csaf_provider(base_url, name='', poll_interval=21600):
+    base_url = (base_url or '').strip()
+    if not base_url.startswith(('http://', 'https://')):
+        raise ValueError('Provider base URL must be http(s)')
+    base_url = base_url.rstrip('/') + '/'
+    name = (name or '').strip() or base_url
+    try:
+        poll_interval = int(poll_interval)
+    except (TypeError, ValueError):
+        raise ValueError('Poll interval must be a number of seconds')
+    if poll_interval < 60:
+        raise ValueError('Poll interval must be at least 60 seconds')
+    with database() as db:
+        if db.execute('SELECT 1 FROM csaf_providers WHERE base_url=?', (base_url,)).fetchone():
+            raise ValueError('Provider already configured')
+        db.execute('INSERT INTO csaf_providers(name,base_url,poll_interval) VALUES (?,?,?)', (name, base_url, poll_interval))
+
+
+def remove_csaf_provider(ident):
+    with database() as db:
+        if not db.execute('SELECT 1 FROM csaf_providers WHERE id=?', (ident,)).fetchone():
+            raise ValueError('Provider not found')
+        # Imported advisories and decisions outlive their provider; only the feed stops syncing.
+        db.execute('UPDATE csaf_documents SET provider_id=NULL WHERE provider_id=?', (ident,))
+        db.execute('DELETE FROM csaf_providers WHERE id=?', (ident,))
+
+
+def set_csaf_provider_enabled(ident, enabled):
+    with database() as db:
+        if not db.execute('SELECT 1 FROM csaf_providers WHERE id=?', (ident,)).fetchone():
+            raise ValueError('Provider not found')
+        db.execute('UPDATE csaf_providers SET enabled=? WHERE id=?', (int(enabled), ident))
+
+
+def _provider_due(provider):
+    last = csaf.parse_timestamp(provider['last_sync_at'])
+    return last is None or datetime.now(timezone.utc) - last >= timedelta(seconds=provider['poll_interval'])
+
+
+def ingest_csaf_document(document, provider, url):
+    """Store one CSAF document under the issue #5 merge rule; True when something changed.
+
+    A document whose CVE already exists in NVD attaches to that record as enrichment
+    (NVD stays canonical). A vendor-only document gets its own record keyed by tracking
+    ID until the CVE appears in NVD, then reconciliation merges the two.
+    """
+    metadata = csaf.document_metadata(document)
+    ident = metadata['tracking_id']
+    raw = json.dumps(document, separators=(',', ':'), sort_keys=True)
+    with database() as db:
+        active = _enabled(db)
+        stored = db.execute('SELECT raw FROM csaf_documents WHERE tracking_id=?', (ident,)).fetchone()
+        if stored and stored['raw'] == raw:
+            return False
+        cve_match = next((candidate for candidate in metadata['cve_ids']
+                          if db.execute('SELECT 1 FROM cves WHERE id=?', (candidate,)).fetchone()), None)
+        owner = cve_match or ident
+        if cve_match:
+            db.execute("UPDATE cves SET sources='nvd,csaf' WHERE id=? AND sources='nvd'", (cve_match,))
+        else:
+            db.execute('''INSERT INTO cves(id,description,severity,published,modified,raw,products,sources)
+                VALUES (?,?,?,?,?,?,?,'csaf') ON CONFLICT(id) DO UPDATE SET
+                description=excluded.description,severity=excluded.severity,published=excluded.published,
+                modified=excluded.modified,raw=excluded.raw''',
+                (ident, metadata['summary'] or metadata['title'] or '', metadata['severity'],
+                 metadata['initial_release'], metadata['current_release'], raw, ''))
+        db.execute('''INSERT INTO csaf_documents(tracking_id,provider_id,cve_id,cve_ids,raw,status,title,publisher,
+                initial_release,current_release,severity,url,synced_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(tracking_id) DO UPDATE SET provider_id=excluded.provider_id,cve_id=excluded.cve_id,
+            cve_ids=excluded.cve_ids,raw=excluded.raw,status=excluded.status,title=excluded.title,
+            publisher=excluded.publisher,initial_release=excluded.initial_release,current_release=excluded.current_release,
+            severity=excluded.severity,url=excluded.url,synced_at=excluded.synced_at''',
+            (ident, provider['id'], owner, json.dumps(metadata['cve_ids']), raw, metadata['status'],
+             metadata['title'], metadata['publisher'] or provider['name'], metadata['initial_release'],
+             metadata['current_release'], metadata['severity'], url, now()))
+        pairs = _csaf_pairs(document)
+        if cve_match:
+            # Keep the NVD pairs and union the CSAF pairs on top; either source may reindex later.
+            existing = sorted({(row['vendor'], row['product']) for row in db.execute(
+                'SELECT vendor,product FROM advisory_products WHERE cve_id=?', (owner,))})
+            db.execute('DELETE FROM advisory_products WHERE cve_id=?', (owner,))
+            db.executemany('INSERT OR IGNORE INTO advisory_products VALUES (?,?,?)',
+                           ((owner, v, p) for v, p in existing + pairs))
+        else:
+            # The document is the record's only source: its pairs replace any previous revision's.
+            db.execute('DELETE FROM advisory_products WHERE cve_id=?', (owner,))
+            db.executemany('INSERT OR IGNORE INTO advisory_products VALUES (?,?,?)', ((owner, v, p) for v, p in pairs))
+        _refresh_products_text(db, owner)
+        _decision(db, owner, db.execute('SELECT raw FROM cves WHERE id=?', (owner,)).fetchone()['raw'], active)
+        return True
+
+
+def sync_csaf_provider(provider, on_progress=None):
+    """Sync one CSAF provider: discover indexes, fetch changed documents, ingest.
+
+    Returns (fetched, ingested, failed); provider bookkeeping is always written.
+    Raises ValueError when no usable index exists at the configured base URL.
+    """
+    with _sync_lock:
+        base_url = provider['base_url']
+        with database() as db:
+            row = db.execute('SELECT checkpoint FROM csaf_providers WHERE id=?', (provider['id'],)).fetchone()
+        checkpoint = csaf.parse_timestamp(row['checkpoint'] if row else None)
+        cutoff = checkpoint - timedelta(days=1) if checkpoint else None
+        max_seen = None
+        fetched = ingested = failed = 0
+        indexed = False
+        for feed_root in csaf.provider_channels(base_url):
+            entries = csaf.discover_entries(feed_root)
+            if not entries:
+                continue
+            indexed = True
+            for timestamp, path in entries:
+                parsed = csaf.parse_timestamp(timestamp)
+                if parsed and (max_seen is None or parsed > max_seen):
+                    max_seen = parsed
+                if cutoff is None or parsed is None or parsed > cutoff:
+                    url = urljoin(feed_root, path)
+                    fetched += 1
+                    try:
+                        document = csaf.parse_document(csaf.fetch(url))
+                        if document is None:
+                            failed += 1
+                            continue
+                        if ingest_csaf_document(document, provider, url):
+                            ingested += 1
+                    except Exception as exc:
+                        failed += 1
+                        log.warning('CSAF document %s failed: %s', url, exc)
+                    if on_progress:
+                        on_progress(fetched, ingested)
+        if not indexed:
+            message = f'No usable CSAF index (changes.csv, index.txt, or index.xml) at {base_url}'
+            with database() as db:
+                db.execute('UPDATE csaf_providers SET last_error=? WHERE id=?', (message, provider['id']))
+            raise ValueError(message)
+        with database() as db:
+            if failed:
+                # Keep the checkpoint so failed documents are retried on the next run.
+                db.execute('UPDATE csaf_providers SET last_error=? WHERE id=?',
+                           (f'{failed} CSAF document(s) failed to fetch or parse', provider['id']))
+            else:
+                db.execute('UPDATE csaf_providers SET last_sync_at=?, last_error=NULL, checkpoint=? WHERE id=?',
+                           (now(), max_seen.isoformat(timespec='milliseconds').replace('+00:00', 'Z') if max_seen else provider['checkpoint'],
+                            provider['id']))
+        return fetched, ingested, failed
+
+
+def _merge_csaf_record(db, owner, cve, active):
+    """Move a tracking-ID record's data and manual work into the NVD record for the same CVE."""
+    if owner == cve or not db.execute('SELECT 1 FROM cves WHERE id=?', (owner,)).fetchone():
+        return
+    source = db.execute('SELECT notes,disposition,completed_at,reviewed_modified FROM triage WHERE cve_id=?', (owner,)).fetchone()
+    target = db.execute('SELECT notes,disposition,completed_at FROM triage WHERE cve_id=?', (cve,)).fetchone()
+    manual = source and (source['notes'] or source['disposition'] or source['completed_at'])
+    untouched = target is None or (not target['notes'] and not target['disposition'] and not target['completed_at'])
+    if manual and untouched:
+        db.execute('''INSERT INTO triage(cve_id,notes,disposition,completed_at,reviewed_modified)
+            VALUES (?,?,?,?,?) ON CONFLICT(cve_id) DO UPDATE SET notes=excluded.notes,
+            disposition=excluded.disposition,completed_at=excluded.completed_at,reviewed_modified=excluded.reviewed_modified''',
+            (cve, source['notes'] or '', source['disposition'], source['completed_at'], source['reviewed_modified']))
+    elif manual and source['notes'] and target is not None:
+        db.execute('UPDATE triage SET notes=? WHERE cve_id=?',
+                   ((target['notes'] + '\n' + source['notes']).strip(), cve))
+    db.execute('DELETE FROM triage WHERE cve_id=?', (owner,))
+    db.execute('INSERT OR IGNORE INTO advisory_products(cve_id,vendor,product) SELECT ?,vendor,product FROM advisory_products WHERE cve_id=?',
+               (cve, owner))
+    db.execute('DELETE FROM advisory_products WHERE cve_id=?', (owner,))
+    db.execute('UPDATE csaf_documents SET cve_id=? WHERE cve_id=?', (cve, owner))
+    db.execute('DELETE FROM cves WHERE id=?', (owner,))
+    db.execute("UPDATE cves SET sources='nvd,csaf' WHERE id=? AND sources='nvd'", (cve,))
+    _reindex_csaf_products(db, cve)
+    _decision(db, cve, db.execute('SELECT raw FROM cves WHERE id=?', (cve,)).fetchone()['raw'], active)
+
+
+def reconcile_csaf():
+    """Merge CSAF-only records into NVD records once their CVE appears (issue #5 merge rule)."""
+    merged = 0
+    with database() as db:
+        active = _enabled(db)
+        pending = db.execute('''SELECT d.cve_id AS owner, j.value AS cve
+            FROM csaf_documents d, json_each(d.cve_ids) j
+            WHERE j.value != d.cve_id AND EXISTS (SELECT 1 FROM cves c WHERE c.id = j.value)''').fetchall()
+        for row in pending:
+            _merge_csaf_record(db, row['owner'], row['cve'], active)
+            merged += 1
+    if merged:
+        log.info('CSAF reconciliation merged %s record(s) into NVD advisories', merged)
+    return merged
+
+
+def sync_all(force=False, on_progress=None):
+    """Sync NVD and due CSAF providers, isolating each source's failures (issue #5)."""
+    results = []
+    try:
+        count = sync_advisories(on_progress)
+        reconcile_csaf()
+        results.append({'source': 'nvd', 'count': count, 'failed': 0, 'error': None})
+    except Exception as exc:
+        log.exception('NVD sync failed')
+        results.append({'source': 'nvd', 'count': 0, 'failed': 0, 'error': str(exc)})
+    for provider in [row for row in csaf_providers() if row['enabled']]:
+        if not force and not _provider_due(provider):
+            continue
+        try:
+            fetched, ingested, failed = sync_csaf_provider(provider, on_progress)
+            results.append({'source': 'csaf', 'name': provider['name'], 'count': ingested, 'failed': failed,
+                            'error': f'{failed} document(s) failed' if failed else None})
+        except Exception as exc:
+            log.exception('CSAF provider %s sync failed', provider['base_url'])
+            try:
+                with database() as db:
+                    db.execute('UPDATE csaf_providers SET last_error=? WHERE id=?', (str(exc), provider['id']))
+            except Exception:
+                log.exception('Could not record CSAF provider error')
+            results.append({'source': 'csaf', 'name': provider['name'], 'count': 0, 'failed': 0, 'error': str(exc)})
+    return results
 
 
 def coverage():
@@ -358,7 +649,7 @@ def set_disposition(cve_id, disposition):
                 (cve_id, disposition, now() if disposition != 'verified' else None, cve['modified']))
 
 
-def _where(search='', vendor='', product='', severity='', state='inbox', scope='all'):
+def _where(search='', vendor='', product='', severity='', state='inbox', scope='all', source=''):
     clause = ['1=1']
     params = []
     if search:
@@ -376,6 +667,11 @@ def _where(search='', vendor='', product='', severity='', state='inbox', scope='
     if severity:
         clause.append('c.severity=?')
         params.append(severity)
+    if source:
+        if source not in ('nvd', 'csaf'):
+            raise ValueError('Unknown source')
+        clause.append('c.sources LIKE ?')
+        params.append(f'%{source}%')
     states = {'inbox': 't.completed_at IS NULL AND t.rule_ids IS NULL',
               'verified': "t.disposition='verified'",
               'reviewed': 't.completed_at IS NOT NULL',
@@ -394,14 +690,15 @@ def _where(search='', vendor='', product='', severity='', state='inbox', scope='
     return ' AND '.join(clause), params
 
 
-def advisory_count(search='', vendor='', product='', severity='', state='inbox', scope='all'):
-    where, params = _where(search, vendor, product, severity, state, scope)
+def advisory_count(search='', vendor='', product='', severity='', state='inbox', scope='all', source=''):
+    where, params = _where(search, vendor, product, severity, state, scope, source)
     return rows(f'SELECT COUNT(*) AS total FROM cves c LEFT JOIN triage t ON t.cve_id=c.id WHERE {where}', params)[0]['total']
 
 
-def advisories(search='', vendor='', product='', severity='', state='inbox', limit=50, offset=0, scope='all'):
-    where, params = _where(search, vendor, product, severity, state, scope)
-    return rows(f'''SELECT c.id,c.description,c.severity,c.published,c.modified,c.products,
+def advisories(search='', vendor='', product='', severity='', state='inbox', limit=50, offset=0, scope='all', source=''):
+    where, params = _where(search, vendor, product, severity, state, scope, source)
+    return rows(f'''SELECT c.id,c.description,c.severity,c.published,c.modified,c.products,c.sources,
+        COALESCE((SELECT d.url FROM csaf_documents d WHERE d.cve_id=c.id ORDER BY d.current_release DESC LIMIT 1),'') AS csaf_url,
         CASE WHEN t.completed_at IS NOT NULL THEN 'reviewed'
              WHEN t.rule_ids IS NOT NULL THEN 'auto_archived' ELSE 'inbox' END AS state,
         CASE WHEN t.completed_at IS NOT NULL AND t.disposition IS NULL THEN 'completed'
@@ -423,16 +720,37 @@ def advisory_products(cve_id):
     return rows('SELECT vendor,product FROM advisory_products WHERE cve_id=? ORDER BY vendor,product', (cve_id,))
 
 
-def export_csv(search='', vendor='', product='', severity='', state='all', scope='all'):
+def csaf_details(cve_id):
+    """Stored CSAF documents linked to an advisory, with display mappings for the detail view."""
+    documents = []
+    for row in rows('''SELECT tracking_id,cve_ids,raw,status,title,publisher,initial_release,current_release,
+            severity,url,synced_at FROM csaf_documents WHERE cve_id=? ORDER BY current_release DESC''', (cve_id,)):
+        try:
+            document = json.loads(row['raw']) if row['raw'] else {}
+        except ValueError:
+            document = {}
+        documents.append({
+            'tracking_id': row['tracking_id'], 'status': row['status'], 'title': row['title'],
+            'publisher': row['publisher'], 'initial_release': row['initial_release'],
+            'current_release': row['current_release'], 'severity': row['severity'], 'url': row['url'],
+            'synced_at': row['synced_at'], 'cve_ids': json.loads(row['cve_ids'] or '[]'),
+            'references': csaf.document_references(document),
+            'product_status': csaf.document_product_status(document),
+            'remediations': csaf.document_remediations(document),
+        })
+    return documents
+
+
+def export_csv(search='', vendor='', product='', severity='', state='all', scope='all', source=''):
     stream = io.StringIO()
     writer = csv.writer(stream)
-    writer.writerow(('CVE', 'Severity', 'Published', 'Modified', 'Vendor/Product', 'State', 'Disposition',
+    writer.writerow(('CVE', 'Source', 'Severity', 'Published', 'Modified', 'Vendor/Product', 'State', 'Disposition',
                      'Automatic rule IDs', 'Automatic reason', 'Notes', 'Completed'))
     offset = 0
     while True:
-        batch = advisories(search, vendor, product, severity, state, 5000, offset, scope)
+        batch = advisories(search, vendor, product, severity, state, 5000, offset, scope, source)
         for item in batch:
-            fields = (item['id'], item['severity'], item['published'], item['modified'],
+            fields = (item['id'], item['sources'], item['severity'], item['published'], item['modified'],
                       item['products'], item['state'], item['disposition'], item['rule_ids'], item['reason'],
                       item['notes'], item['completed_at'])
             writer.writerow([_csv_safe(field) for field in fields])
@@ -448,7 +766,7 @@ def _csv_safe(value):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Local NVD advisory inbox')
+    parser = argparse.ArgumentParser(description='Local advisory inbox (NVD + CSAF)')
     parser.add_argument('--db', help='SQLite path')
     sub = parser.add_subparsers(dest='command', required=True)
     sub.add_parser('serve')
@@ -456,6 +774,7 @@ def main():
     listing = sub.add_parser('inbox')
     listing.add_argument('--state', choices=['inbox', 'verified', 'reviewed', 'auto_archived', 'all'], default='inbox')
     listing.add_argument('--search', default='')
+    listing.add_argument('--source', choices=['nvd', 'csaf'], default=None)
     sub.add_parser('coverage')
     add = sub.add_parser('add-coverage'); add.add_argument('vendor')
     sub.add_parser('rules')
@@ -464,9 +783,16 @@ def main():
     rule.add_argument('--minimum-version', default=''); rule.add_argument('--reason', default='')
     disable = sub.add_parser('disable-rule'); disable.add_argument('id', type=int)
     remove = sub.add_parser('delete-rule'); remove.add_argument('id', type=int)
+    sub.add_parser('csaf-providers')
+    provider = sub.add_parser('add-csaf-provider'); provider.add_argument('base_url')
+    provider.add_argument('--name', default=''); provider.add_argument('--interval', type=int, default=21600)
+    remove_provider = sub.add_parser('remove-csaf-provider'); remove_provider.add_argument('id', type=int)
+    disable_provider = sub.add_parser('disable-csaf-provider'); disable_provider.add_argument('id', type=int)
+    enable_provider = sub.add_parser('enable-csaf-provider'); enable_provider.add_argument('id', type=int)
     export = sub.add_parser('export'); export.add_argument('--state', choices=['inbox', 'verified', 'reviewed', 'auto_archived', 'all'], default='all')
     export.add_argument('--search', default=''); export.add_argument('--vendor', default='')
     export.add_argument('--product', default=''); export.add_argument('--severity', default='')
+    export.add_argument('--source', choices=['nvd', 'csaf'], default=None)
     args = parser.parse_args()
     global DB_PATH
     if args.db:
@@ -481,12 +807,16 @@ def main():
         web.run()
     elif args.command == 'sync':
         try:
-            print(sync_advisories())
+            for result in sync_all(force=True):
+                if result['error']:
+                    log.error('Sync %s failed: %s', result['source'], result['error'])
+                else:
+                    log.info('Sync %s complete: %s record(s) checked', result['source'], result['count'])
         except Exception:
             log.exception('Advisory sync failed')
             raise
     elif args.command == 'inbox':
-        print(json.dumps(advisories(search=args.search, state=args.state), indent=2))
+        print(json.dumps(advisories(search=args.search, state=args.state, source=args.source or ''), indent=2))
     elif args.command == 'coverage':
         print(json.dumps(coverage(), indent=2))
     elif args.command == 'add-coverage':
@@ -499,8 +829,18 @@ def main():
         set_rule_enabled(args.id, False)
     elif args.command == 'delete-rule':
         delete_rule(args.id)
+    elif args.command == 'csaf-providers':
+        print(json.dumps(csaf_providers(), indent=2))
+    elif args.command == 'add-csaf-provider':
+        add_csaf_provider(args.base_url, args.name, args.interval)
+    elif args.command == 'remove-csaf-provider':
+        remove_csaf_provider(args.id)
+    elif args.command == 'disable-csaf-provider':
+        set_csaf_provider_enabled(args.id, False)
+    elif args.command == 'enable-csaf-provider':
+        set_csaf_provider_enabled(args.id, True)
     elif args.command == 'export':
-        print(export_csv(args.search, args.vendor, args.product, args.severity, args.state), end='')
+        print(export_csv(args.search, args.vendor, args.product, args.severity, args.state, source=args.source or ''), end='')
 
 
 if __name__ == '__main__':

@@ -1,6 +1,6 @@
 # FleetCVEs
 
-A small local advisory inbox backed by NVD, SQLite, NiceGUI, a JSON API, and a CLI. Advisories are imported broadly; explicit product rules file away only those proven irrelevant. Everything uncertain stays in the Inbox for review. No CPE catalog download, asset inventory, or login is required.
+A small local advisory inbox backed by NVD and optional CSAF provider feeds, SQLite, NiceGUI, a JSON API, and a CLI. Advisories are imported broadly; explicit product rules file away only those proven irrelevant. Everything uncertain stays in the Inbox for review. No CPE catalog download, asset inventory, or login is required.
 
 ## Quick start
 
@@ -29,6 +29,34 @@ Auto-archive is **not** a patch or manual disposition. Its human-readable matchi
 
 Use **N/A** for an advisory manually judged not applicable, **Verified** for confirmed affected work that should remain in the Inbox, and **Resolved** after remediation. N/A and Resolved appear under **History → Reviewed**; Verified stays in the Inbox. All three survive sync and rule changes. A changed NVD modification time flags a manually reviewed advisory; **Reopen** clears its manual disposition and reapplies current product rules. Notes persist throughout.
 
+## CSAF providers
+
+NVD is the primary source; [CSAF](https://docs.oasis-open.org/csaf/csaf/v2.0/csaf-spec.html) provider repositories are a second, optional source for vendor advisories — for example Red Hat's security data feed. Add a provider under **Sources** or with the CLI:
+
+```bash
+fleetcves add-csaf-provider https://security.access.redhat.com/data/csaf/v2/advisories/
+fleetcves csaf-providers
+fleetcves disable-csaf-provider 1
+fleetcves remove-csaf-provider 1
+```
+
+Point a provider at a CSAF feed root. Discovery is deliberately loose: FleetCVEs reads `provider-metadata.json` (at `.well-known/csaf/` or beside the base URL) and syncs the `distributions` it advertises, falling back to the base URL when metadata is absent or unparseable. Each feed root is indexed through `changes.csv`, `index.txt`, or a ROLIE/Atom `index.xml`, whichever is present. Syncing is incremental — a checkpoint stores the newest document timestamp seen, every run re-fetches a one-day overlap window, and re-fetching an unchanged document is a no-op. The first sync of a new provider imports its entire index, which can be large for high-volume feeds; later syncs only pull what changed. Provider requests are paced at least one second apart and retried on transient errors.
+
+**Tested feeds.** The following CSAF provider feeds have been tested against FleetCVEs. Add a working one with `fleetcves add-csaf-provider <url>`, the **Sources** tab, or `POST /api/csaf-providers`:
+
+- **Red Hat** — `https://security.access.redhat.com/data/csaf/v2/advisories/`. Publishes `changes.csv` with per-document ISO-8601 timestamps, so sync is incremental: after the first full import, each run fetches only what changed. (Its `provider-metadata.json` sits at the `v2/` root above this path, so discovery falls back to the base URL — which works fine.)
+- **Microsoft (MSRC)** — add `https://msrc.microsoft.com/csaf/advisories/` (the advisories directory, not the `provider-metadata.json` file). The provider root `https://msrc.microsoft.com/csaf/` advertises **two** channels — `advisories` (~11.5k docs) and `vex` (~33k) — and FleetCVEs would sync both (~45k documents on first import), but the channels reuse tracking IDs with **different content** (a full advisory vs. a VEX statement), so the `vex` copy — synced second — overwrites the `advisories` one for any CVE present in both. The advisories-only URL sidesteps that (discovery falls back to the base URL and never sees `vex`) and keeps the first import to ~11.5k docs. Either way the feed publishes timestamped `changes.csv`, so sync is incremental after the first import.
+- **F5 SIRT** — `https://f5sirt.f5.com/csaf/`. Two caveats today. (1) The endpoint serves an **incomplete TLS certificate chain** — leaf only, missing the Sectigo OV R40 intermediate — so strict clients (`curl`, Python) reject it while browsers mask it by fetching the intermediate via AIA. Until F5 fixes the binding, run the sync against an augmented CA bundle (system roots plus that intermediate) via `SSL_CERT_FILE`. (2) Its `index.txt` lists paths **without timestamps**, so every sync re-fetches the full ~5,600-document index instead of syncing incrementally. Both are current limitations of the feed, pending fixes on F5's side.
+- **Cisco PSIRT** — `https://www.cisco.com/.well-known/csaf/`. Works, but only because FleetCVEs sends a **curl User-Agent** on its CSAF fetches: the feed sits behind Akamai, which answers non-curl UAs with **HTTP 403** (a custom `FleetCVEs/…` UA and even a browser UA on a non-browser TLS stack are both rejected) while allowing `curl/*`. So it is User-Agent filtering, not TLS fingerprinting or rate limiting. The feed itself is healthy — timestamped `changes.csv`, ~2.9k documents — so sync is incremental after the first full import. Caveat: the curl UA is impersonation that leans on Akamai's current rule; if that tightens, Cisco 403s again, and `csaf.fetch` does not retry 403s.
+
+**Merge rule.** One record per CVE. A CSAF document whose CVE NVD already imported attaches to that NVD record as enrichment, and NVD stays canonical for product matching and rules. A vendor-only document (its CVE not yet in NVD) gets its own Inbox record keyed by tracking ID; when that CVE later appears in NVD, reconciliation merges the two into the NVD record, preserving notes and manual dispositions. Each advisory shows its source — `NVD`, `CSAF`, or `NVD + CSAF` — and the Inbox and CSV export can be filtered by it.
+
+**Rule parity.** Product rules file CSAF advisories exactly as NVD ones: an advisory auto-files only when every known-affected product is covered. Version-based rules rely on fixed-version inference — a numeric `vendor_fix` remediation version *F* bounds the affected line (fixed in *F* means affected versions lie below *F*), so *F* at or below the rule's minimum/cutoff covers the advisory, and for a baseline *F* must also fall on the rule's branch. Unparseable versions, ambiguous or missing remediations, and products without a rule-matchable CPE or Package URL identification stay in the Inbox. Documents that declare only `product_status.fixed`, or otherwise do not enumerate known-affected products, cannot be auto-filed by version and remain in the Inbox for review.
+
+**Failure isolation.** Each provider syncs independently. A malformed document, missing index, or unreachable provider is recorded against that provider (`last_error`) and never blocks the other providers or NVD.
+
+**Not yet implemented.** CSAF *aggregator* listings — a feed that indexes other providers' documents — are not followed; point FleetCVEs at each provider's feed root directly. CSAF document signatures are stored but **not** cryptographically verified, so treat provider content with the same trust you give NVD.
+
 ## Configuration
 
 | Variable | Purpose |
@@ -46,6 +74,7 @@ Requests are serialized and spaced at least 6.1 seconds apart (0.65 with a key),
 fleetcves sync
 fleetcves inbox --state inbox
 fleetcves inbox --state reviewed --search CVE-2026
+fleetcves inbox --source csaf
 fleetcves add-coverage cisco
 fleetcves coverage
 fleetcves add-rule exclude cisco unused_product --reason 'Not deployed'
@@ -54,21 +83,28 @@ fleetcves add-rule older f5 big-ip_local_traffic_manager --minimum-version 17.1.
 fleetcves rules
 fleetcves disable-rule 1
 fleetcves delete-rule 1
+fleetcves csaf-providers
+fleetcves add-csaf-provider https://security.access.redhat.com/data/csaf/v2/advisories/
+fleetcves disable-csaf-provider 1
+fleetcves remove-csaf-provider 1
 fleetcves export --state inbox --vendor cisco > inbox.csv
+fleetcves export --source csaf > csaf.csv
 fleetcves --db /path/to/fleet.sqlite3 sync
 ```
 
-`export` also accepts `--search`, `--product`, `--severity`, and `--state all|inbox|verified|reviewed|auto_archived`. CSV includes source, disposition, and decision data and prefixes formula-like cells to protect spreadsheet readers.
+`inbox` and `export` also accept `--source nvd|csaf`. `export` also accepts `--search`, `--product`, `--severity`, and `--state all|inbox|verified|reviewed|auto_archived`. CSV includes source, disposition, and decision data and prefixes formula-like cells to protect spreadsheet readers.
 
 ## JSON API
 
-The localhost server exposes GET /api/advisories (search, vendor, product, severity, state, limit, offset, scope), GET /api/advisories/count, GET /api/advisories/{cve_id} (full stored NVD record), GET /api/export.csv (same filters), coverage and rules CRUD routes, and advisory notes/disposition updates. scope=covered|unmapped|all defaults to all for API compatibility; the UI defaults to covered. The UI and CLI share one SQLite file.
+The localhost server exposes GET /api/advisories (search, vendor, product, severity, state, scope, source, limit, offset), GET /api/advisories/count, GET /api/advisories/{cve_id} (full stored NVD record), GET /api/advisories/{cve_id}/csaf (linked CSAF documents with publisher, tracking status/version, dates, product-status summary, remediations, and references), GET /api/export.csv (same filters), coverage, rules, and CSAF-provider (`/api/csaf-providers`) CRUD routes, and advisory notes/disposition updates. `source=nvd|csaf` filters by origin; `scope=covered|unmapped|all` defaults to all for API compatibility while the UI defaults to covered. The UI and CLI share one SQLite file.
 
 For a local integration, for example:
 
 ```bash
 curl 'http://127.0.0.1:8080/api/advisories?state=inbox&vendor=cisco&severity=HIGH'
+curl 'http://127.0.0.1:8080/api/advisories?state=inbox&source=csaf'
 curl -X POST http://127.0.0.1:8080/api/coverage -H 'Content-Type: application/json' -d '{"vendor":"cisco"}'
+curl -X POST http://127.0.0.1:8080/api/csaf-providers -H 'Content-Type: application/json' -d '{"base_url":"https://security.access.redhat.com/data/csaf/v2/advisories/"}'
 curl -X PUT http://127.0.0.1:8080/api/advisories/CVE-2026-1234/disposition -H 'Content-Type: application/json' -d '{"disposition":"verified"}'
 curl -o inbox.csv 'http://127.0.0.1:8080/api/export.csv?state=inbox&vendor=cisco'
 ```

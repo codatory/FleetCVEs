@@ -1,0 +1,359 @@
+"""CSAF provider discovery, fetching, and document parsing (issue #5).
+
+Stdlib only. Discovery is deliberately loose: providers vary in how they publish, so
+we probe the mechanisms they actually use and skip anything malformed rather than fail.
+"""
+import csv
+import io
+import json
+import logging
+import re
+import time
+import xml.etree.ElementTree as ElementTree
+from datetime import datetime, timezone
+from urllib.error import HTTPError
+from urllib.parse import urljoin
+from urllib.request import Request, urlopen
+
+log = logging.getLogger(__name__)
+
+# Cisco's CSAF feed sits behind Akamai, which 403s non-curl User-Agents; send curl's to stay reachable.
+_USER_AGENT = 'curl/8.21.0'
+_TIMESTAMP = re.compile(r'\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?')
+_CVE = re.compile(r'CVE-\d{4}-\d{4,}\Z')
+_HEX40 = re.compile(r'[0-9a-fA-F]{40}\Z')
+_ATOM = '{http://www.w3.org/2005/Atom}'
+_SEVERITY_RANK = {'CRITICAL': 4, 'HIGH': 3, 'MEDIUM': 2, 'LOW': 1, 'NONE': 0}
+
+
+def fetch(url, timeout=45, attempts=5):
+    """Fetch one CSAF resource; paced across processes and retried on transient failures."""
+    from fleetcves import _pace  # deferred: fleetcves imports this module
+    headers = {'User-Agent': _USER_AGENT}
+    for attempt in range(attempts):
+        try:
+            _pace(1.0)
+            with urlopen(Request(url, headers=headers), timeout=timeout) as response:
+                return response.read()
+        except HTTPError as exc:
+            if exc.code != 429 and exc.code < 500 or attempt == attempts - 1:
+                raise
+            wait = 5 * 2 ** attempt
+            try:
+                wait = max(wait, min(120, int(exc.headers['Retry-After'])))
+            except (KeyError, TypeError, ValueError):
+                pass
+        except OSError:
+            if attempt == attempts - 1:
+                raise
+            wait = 5 * 2 ** attempt
+        time.sleep(wait)
+
+
+def provider_channels(base_url):
+    """Feed roots advertised by a provider's metadata, else the base URL itself.
+
+    Probes the CSAF well-known path and a sibling file; a missing or unparseable
+    metadata document is not an error, we simply fall back to the configured base URL.
+    Advertised distribution channels are authoritative, so the base URL is used only
+    as a fallback when metadata declares none.
+    """
+    roots = []
+    # urljoin drops the final path segment unless the base URL ends in a slash.
+    base_url = base_url if base_url.endswith('/') else base_url + '/'
+    for path in ('.well-known/csaf/provider-metadata.json', 'provider-metadata.json'):
+        try:
+            metadata = json.loads(fetch(urljoin(base_url, path)))
+        except Exception as exc:
+            log.debug('CSAF provider metadata %s unavailable: %s', urljoin(base_url, path), exc)
+            continue
+        if not isinstance(metadata, dict):
+            continue
+        publisher = metadata.get('publisher')
+        if isinstance(publisher, dict) and isinstance(publisher.get('name'), str):
+            log.info('CSAF provider %s is %s', base_url, publisher['name'])
+        for distribution in metadata.get('distributions') or []:
+            if not isinstance(distribution, dict):
+                continue
+            for key in ('directory_url', 'url'):
+                channel = distribution.get(key)
+                if isinstance(channel, str) and channel.startswith(('http://', 'https://')):
+                    channel = channel if channel.endswith('/') else channel + '/'
+                    if channel not in roots:
+                        roots.append(channel)
+        break
+    return roots or [base_url]
+
+
+def _looks_timestamp(field):
+    return bool(_TIMESTAMP.fullmatch(field))
+
+
+def _looks_path(field):
+    # A document path contains a slash or a document extension, and is not a bare sha-1.
+    return ('/' in field or field.endswith(('.json', '.csaf'))) and not _HEX40.fullmatch(field)
+
+
+def parse_changes_csv(text):
+    """(timestamp|None, path) entries from a changes.csv index; header rows drop out naturally."""
+    entries = []
+    for row in csv.reader(io.StringIO(text)):
+        timestamp = path = None
+        for field in row:
+            field = field.strip()
+            if not field:
+                continue
+            if timestamp is None and _looks_timestamp(field):
+                timestamp = field
+            elif path is None and _looks_path(field):
+                path = field
+        if path:
+            entries.append((timestamp, path))
+    return entries
+
+
+def parse_index_txt(text):
+    """(None, path) entries from a plain index.txt listing."""
+    return [(None, line.strip()) for line in text.splitlines() if line.strip() and not line.strip().startswith('#')]
+
+
+def parse_rolie_index(text):
+    """(timestamp|None, href) entries from a ROLIE/Atom index feed."""
+    try:
+        root = ElementTree.fromstring(text)
+    except ElementTree.ParseError as exc:
+        log.warning('Unparseable ROLIE index: %s', exc)
+        return []
+    feed_updated = root.findtext(f'{_ATOM}updated') or root.findtext(f'{_ATOM}published')
+    entries = []
+    for entry in root.iter(f'{_ATOM}entry'):
+        updated = entry.findtext(f'{_ATOM}updated') or entry.findtext(f'{_ATOM}published') or feed_updated
+        href = None
+        for link in entry.findall(f'{_ATOM}link'):
+            if link.get('href') and link.get('rel', 'alternate') == 'alternate':
+                href = link.get('href')
+                break
+            if link.get('href') and href is None:
+                href = link.get('href')
+        if href:
+            entries.append(((updated or '').strip() or None, href.strip()))
+    return entries
+
+
+def discover_entries(feed_root):
+    """Index entries (timestamp, path) for one feed root, preferring the richest index."""
+    for name, parser in (('changes.csv', parse_changes_csv), ('index.txt', parse_index_txt), ('index.xml', parse_rolie_index)):
+        try:
+            text = fetch(urljoin(feed_root, name)).decode('utf-8', 'replace')
+        except Exception as exc:
+            log.debug('CSAF index %s%s unavailable: %s', feed_root, name, exc)
+            continue
+        entries = parser(text)
+        if entries:
+            return entries
+    return []
+
+
+def parse_timestamp(value):
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).strip().replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def parse_document(payload):
+    """Loosely validate a fetched CSAF document; return the dict or None."""
+    try:
+        document = json.loads(payload)
+    except (ValueError, UnicodeDecodeError) as exc:
+        log.warning('Skipping unparseable CSAF document: %s', exc)
+        return None
+    if not isinstance(document, dict):
+        log.warning('Skipping CSAF document that is not a JSON object')
+        return None
+    container = document.get('document')
+    tracking = container.get('tracking') if isinstance(container, dict) else None
+    if not isinstance(tracking, dict) or not isinstance(tracking.get('id'), str) or not tracking['id'].strip():
+        log.warning('Skipping CSAF document without document.tracking.id')
+        return None
+    return document
+
+
+def _text(value):
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def cve_ids(document):
+    """CVE IDs referenced by a document, tolerating string, list, and object shapes."""
+    found = []
+    for vulnerability in document.get('vulnerabilities') or []:
+        if not isinstance(vulnerability, dict):
+            continue
+        candidates = []
+        cve = vulnerability.get('cve')
+        if isinstance(cve, str):
+            candidates.append(cve)
+        elif isinstance(cve, list):
+            for item in cve:
+                if isinstance(item, str):
+                    candidates.append(item)
+                elif isinstance(item, dict) and isinstance(item.get('cve'), str):
+                    candidates.append(item['cve'])
+        for ident in vulnerability.get('ids') or []:
+            if isinstance(ident, str):
+                candidates.append(ident)
+        for candidate in candidates:
+            candidate = candidate.strip()
+            if _CVE.fullmatch(candidate) and candidate not in found:
+                found.append(candidate)
+    return found
+
+
+def _score_rank(key, score):
+    version = score.get('version')
+    text = str(version) if isinstance(version, (str, int, float)) else str(key)
+    digits = re.sub(r'[^0-9]', '', text)
+    if digits.startswith('4'):
+        return (4, 0)
+    if digits.startswith('31'):
+        return (3, 1)
+    if digits.startswith('30') or digits == '3':
+        return (3, 0)
+    if digits.startswith('2'):
+        return (2, 0)
+    return (0, 0)
+
+
+def _severity_from_score(score, rank):
+    severity = score.get('baseSeverity')
+    if isinstance(severity, str) and severity.strip().upper() in _SEVERITY_RANK:
+        return severity.strip().upper()
+    base = score.get('baseScore')
+    if isinstance(base, (int, float)) and not isinstance(base, bool):
+        if rank == (2, 0):
+            return 'HIGH' if base >= 7 else 'MEDIUM' if base >= 4 else 'LOW'
+        return 'CRITICAL' if base >= 9 else 'HIGH' if base >= 7 else 'MEDIUM' if base >= 4 else 'LOW' if base > 0 else 'NONE'
+    return None
+
+
+def document_severity(document):
+    """Worst CVSS severity across the document's scores, preferring newer CVSS versions."""
+    best = None
+    for vulnerability in document.get('vulnerabilities') or []:
+        if not isinstance(vulnerability, dict):
+            continue
+        for score in vulnerability.get('scores') or []:
+            if not isinstance(score, dict):
+                continue
+            for key, value in score.items():
+                if not isinstance(value, dict) or not str(key).lower().startswith('cvss'):
+                    continue
+                if 'baseScore' not in value and 'baseSeverity' not in value:
+                    continue
+                rank = _score_rank(key, value)
+                severity = _severity_from_score(value, rank)
+                if severity is None:
+                    continue
+                if best is None or (rank, _SEVERITY_RANK[severity]) > (best[0], best[1]):
+                    best = (rank, _SEVERITY_RANK[severity], severity)
+    return best[2] if best else None
+
+
+def document_summary(document):
+    """Human-readable summary from document notes (summary > general > details), else ''."""
+    container = document.get('document')
+    notes = container.get('notes') if isinstance(container, dict) else None
+    texts = {}
+    for note in notes if isinstance(notes, list) else []:
+        if isinstance(note, dict) and isinstance(note.get('text'), str):
+            texts.setdefault(str(note.get('category', '')).lower(), note['text'])
+    for category in ('summary', 'general', 'details'):
+        if texts.get(category):
+            return texts[category]
+    return ''
+
+
+def document_references(document):
+    """Deduplicated http(s) reference URLs from document and vulnerability references."""
+    urls, seen = [], set()
+
+    def collect(items):
+        for item in items if isinstance(items, list) else []:
+            if isinstance(item, dict) and isinstance(item.get('url'), str) and item['url'].startswith(('http://', 'https://')):
+                if item['url'] not in seen:
+                    seen.add(item['url'])
+                    urls.append(item['url'])
+
+    container = document.get('document')
+    collect(container.get('references') if isinstance(container, dict) else None)
+    for vulnerability in document.get('vulnerabilities') or []:
+        if isinstance(vulnerability, dict):
+            collect(vulnerability.get('references'))
+    return urls
+
+
+def _vulnerabilities(document):
+    return [item for item in document.get('vulnerabilities') or [] if isinstance(item, dict)]
+
+
+def document_product_status(document, limit=10):
+    """{status: {count, sample}} across vulnerabilities, truncated for display."""
+    summary = {}
+    for vulnerability in _vulnerabilities(document):
+        status = vulnerability.get('product_status')
+        if not isinstance(status, dict):
+            continue
+        for key, values in status.items():
+            if not isinstance(key, str):
+                continue
+            items = values if isinstance(values, list) else [values] if isinstance(values, str) else []
+            items = [str(item) for item in items if isinstance(item, (str, int, float))]
+            entry = summary.setdefault(key, {'count': 0, 'sample': []})
+            entry['count'] += len(items)
+            entry['sample'].extend(items[:max(0, limit - len(entry['sample']))])
+    return summary
+
+
+def document_remediations(document, limit=20):
+    """Distinct remediation summaries for display: category, fixed version, link."""
+    items, seen = [], set()
+    for vulnerability in _vulnerabilities(document):
+        for remediation in vulnerability.get('remediations') or []:
+            if not isinstance(remediation, dict):
+                continue
+            fixed = remediation.get('fixedVersion') or remediation.get('fixedBuild')
+            url = remediation.get('url')
+            key = (str(remediation.get('category')), str(fixed), str(url))
+            if key in seen:
+                continue
+            seen.add(key)
+            items.append({
+                'category': remediation.get('category') if isinstance(remediation.get('category'), str) else None,
+                'fixed_version': fixed if isinstance(fixed, str) else None,
+                'url': url if isinstance(url, str) and url.startswith(('http://', 'https://')) else None,
+            })
+            if len(items) >= limit:
+                return items
+    return items
+
+
+def document_metadata(document):
+    """Field mapping onto the advisory model for storage and display."""
+    container = document.get('document') if isinstance(document.get('document'), dict) else {}
+    tracking = container.get('tracking') if isinstance(container.get('tracking'), dict) else {}
+    publisher = container.get('publisher') if isinstance(container.get('publisher'), dict) else {}
+    return {
+        'tracking_id': _text(tracking.get('id')),
+        'status': _text(tracking.get('status')),
+        'version': _text(tracking.get('version')),
+        'title': _text(container.get('title')),
+        'publisher': _text(publisher.get('name')),
+        'initial_release': _text(tracking.get('initial_release_date')) or _text(tracking.get('current_release_date')),
+        'current_release': _text(tracking.get('current_release_date')) or _text(tracking.get('initial_release_date')),
+        'severity': document_severity(document),
+        'summary': document_summary(document),
+        'cve_ids': cve_ids(document),
+    }

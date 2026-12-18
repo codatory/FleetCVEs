@@ -14,8 +14,9 @@ from pydantic import BaseModel
 import fleetcves as store
 
 log = logging.getLogger(__name__)
-sync_state = 'Waiting for NVD sync'
+sync_state = 'Waiting for sync'
 _sync_task = None
+sync_generation = 0
 
 
 class Enabled(BaseModel):
@@ -43,6 +44,12 @@ class Disposition(BaseModel):
     disposition: str | None
 
 
+class CsafProvider(BaseModel):
+    base_url: str
+    name: str = ''
+    poll_interval: int = 21600
+
+
 def apply(fn, *args):
     try:
         return fn(*args)
@@ -51,17 +58,22 @@ def apply(fn, *args):
 
 
 @app.get('/api/advisories')
-def api_advisories(search: str = '', vendor: str = '', product: str = '', severity: str = '', state: str = 'inbox', limit: int = 50, offset: int = 0, scope: str = 'all'):
-    return apply(store.advisories, search, vendor, product, severity, state, limit, offset, scope)
+def api_advisories(search: str = '', vendor: str = '', product: str = '', severity: str = '', state: str = 'inbox', limit: int = 50, offset: int = 0, scope: str = 'all', source: str = ''):
+    return apply(store.advisories, search, vendor, product, severity, state, limit, offset, scope, source)
 
 
 @app.get('/api/advisories/count')
-def api_advisory_count(search: str = '', vendor: str = '', product: str = '', severity: str = '', state: str = 'inbox', scope: str = 'all'):
-    return {'total': apply(store.advisory_count, search, vendor, product, severity, state, scope)}
+def api_advisory_count(search: str = '', vendor: str = '', product: str = '', severity: str = '', state: str = 'inbox', scope: str = 'all', source: str = ''):
+    return {'total': apply(store.advisory_count, search, vendor, product, severity, state, scope, source)}
 
 @app.get('/api/advisories/{cve_id}')
 def api_advisory_detail(cve_id: str):
     return apply(store.advisory_detail, cve_id)
+
+
+@app.get('/api/advisories/{cve_id}/csaf')
+def api_advisory_csaf(cve_id: str):
+    return store.csaf_details(cve_id)
 
 
 @app.put('/api/advisories/{cve_id}/notes')
@@ -115,31 +127,64 @@ def api_delete_rule(rule_id: int):
     return {'ok': True}
 
 
+@app.get('/api/csaf-providers')
+def api_csaf_providers():
+    return store.csaf_providers()
+
+
+@app.post('/api/csaf-providers', status_code=201)
+def api_add_csaf_provider(data: CsafProvider):
+    apply(store.add_csaf_provider, data.base_url, data.name, data.poll_interval)
+    return {'ok': True}
+
+
+@app.put('/api/csaf-providers/{ident}/enabled')
+def api_csaf_provider_enabled(ident: int, data: Enabled):
+    apply(store.set_csaf_provider_enabled, ident, data.enabled)
+    return {'ok': True}
+
+
+@app.delete('/api/csaf-providers/{ident}')
+def api_remove_csaf_provider(ident: int):
+    apply(store.remove_csaf_provider, ident)
+    return {'ok': True}
+
+
 @app.get('/api/export')
 @app.get('/api/export.csv')
-def api_export_csv(search: str = '', vendor: str = '', product: str = '', severity: str = '', state: str = 'all', scope: str = 'all'):
-    return Response(apply(store.export_csv, search, vendor, product, severity, state, scope), media_type='text/csv; charset=utf-8',
+def api_export_csv(search: str = '', vendor: str = '', product: str = '', severity: str = '', state: str = 'all', scope: str = 'all', source: str = ''):
+    return Response(apply(store.export_csv, search, vendor, product, severity, state, scope, source), media_type='text/csv; charset=utf-8',
                     headers={'Content-Disposition': 'attachment; filename="advisories.csv"'})
 
 
-async def run_sync():
+async def run_sync(force=False):
     global sync_state, _sync_task
     if _sync_task and not _sync_task.done():
         return
 
-    def progress(total, index, count):
+    def progress(*args):
         global sync_state
-        sync_state = f'Syncing NVD advisories · {index:,}/{count:,} in current window · {total:,} processed this run'
+        if len(args) >= 3:
+            total, index, count = args[:3]
+            sync_state = f'Syncing NVD advisories · {index:,}/{count:,} in current window · {total:,} processed this run'
+        elif len(args) == 2:
+            fetched, ingested = args
+            sync_state = f'Syncing CSAF advisories · {fetched:,} fetched · {ingested:,} new or updated'
 
     async def work():
-        global sync_state
-        sync_state = 'Syncing NVD advisories…'
+        global sync_state, sync_generation
+        sync_state = 'Syncing…'
         try:
-            count = await asyncio.to_thread(store.sync_advisories, progress)
-            sync_state = f'NVD updated {store.now()[11:16]} UTC · {count:,} records checked'
+            results = await asyncio.to_thread(store.sync_all, force, progress)
+            parts = []
+            for result in results:
+                label = result.get('name') or str(result.get('source', 'source')).upper()
+                parts.append(f'{label} failed' if result.get('error') else f"{label} · {result.get('count', 0):,} checked")
+            sync_state = f"Sync complete {store.now()[11:16]} UTC · " + ' · '.join(parts)
         except Exception as exc:
-            sync_state = f'NVD sync failed: {exc}'
+            sync_state = f'Sync failed: {exc}'
             log.exception('Advisory sync failed')
+        sync_generation += 1
 
     _sync_task = asyncio.create_task(work())
 
@@ -154,7 +199,7 @@ async def sync_worker():
 
 @app.post('/api/sync')
 async def api_sync():
-    await run_sync()
+    await run_sync(force=True)
     return {'ok': True, 'state': sync_state}
 
 
@@ -235,10 +280,46 @@ def show_nvd_detail(cve_id):
             if url.startswith(('https://', 'http://')):
                 ui.link(url, url, new_tab=True).classes('text-sm break-all')
 
-def load_nvd_detail(expansion, cve_id):
+def show_csaf_detail(cve_id):
+    documents = store.csaf_details(cve_id)
+    ui.label('CSAF advisories').classes('font-semibold mt-2')
+    if not documents:
+        ui.label('No CSAF documents are linked to this advisory.').classes('text-sm')
+        return
+    for doc in documents:
+        with ui.column().classes('ml-1 gap-1 border-l pl-3'):
+            ui.label(doc.get('title') or doc['tracking_id']).classes('text-sm font-medium')
+            meta = f"{doc.get('publisher') or '—'} · {doc['tracking_id']}"
+            if doc.get('status'):
+                meta += f" · {doc['status']}"
+            ui.label(meta).classes('text-xs')
+            dates = f"Published {readable_date(doc.get('initial_release'))} · Updated {readable_date(doc.get('current_release'))}"
+            if doc.get('severity'):
+                dates += f" · {doc['severity']}"
+            ui.label(dates).classes('text-xs text-gray-600')
+            for status, info in (doc.get('product_status') or {}).items():
+                sample = ', '.join(info.get('sample') or [])
+                ui.label(f"{status}: {info.get('count', 0)}" + (f" · {sample}" if sample else '')).classes('text-xs break-all')
+            for remediation in doc.get('remediations') or []:
+                text = remediation.get('category') or 'Remediation'
+                if remediation.get('fixed_version'):
+                    text += f" · fixed in {remediation['fixed_version']}"
+                url = remediation.get('url')
+                if url:
+                    ui.link(text, url, new_tab=True).classes('text-xs break-all')
+                else:
+                    ui.label(text).classes('text-xs')
+            for url in doc.get('references') or []:
+                ui.link(url, url, new_tab=True).classes('text-xs break-all')
+
+
+def load_detail(expansion, cve_id, sources):
     expansion.clear()
     with expansion:
-        show_nvd_detail(cve_id)
+        if 'nvd' in sources:
+            show_nvd_detail(cve_id)
+        if 'csaf' in sources:
+            show_csaf_detail(cve_id)
 
 
 
@@ -256,6 +337,7 @@ def index():
         archive_tab = ui.tab('History')
         coverage_tab = ui.tab('Coverage')
         rules_tab = ui.tab('Rules')
+        sources_tab = ui.tab('Sources')
     with ui.tab_panels(tabs, value=inbox_tab).classes('w-full max-w-5xl mx-auto'):
         with ui.tab_panel(coverage_tab):
             ui.label('Monitored vendors').classes('text-lg font-semibold')
@@ -329,6 +411,46 @@ def index():
                         ui.button('Delete', on_click=lambda _, r=rule: confirm_delete(r)).props('flat dense color=negative')
             show_rules()
 
+        with ui.tab_panel(sources_tab):
+            ui.label('CSAF providers').classes('text-lg font-semibold')
+            ui.label('Additional advisory sources synced alongside NVD. Each provider is polled incrementally; advisories merge with NVD by CVE, and a failing provider never blocks the others or NVD.').classes('text-sm text-gray-600')
+            with ui.row().classes('items-end gap-2 flex-wrap'):
+                url_input = ui.input('Provider base URL').props('placeholder="https://security.access.redhat.com/data/csaf/v2/"').classes('w-96')
+                name_input = ui.input('Name (optional)').classes('w-40')
+                interval_input = ui.input('Poll interval (seconds)').props('placeholder="21600"').classes('w-44')
+
+                def add_provider():
+                    interval = (interval_input.value or '').strip()
+                    change(lambda: store.add_csaf_provider(url_input.value or '', name_input.value or '', int(interval) if interval else 21600), show_providers.refresh)
+                    url_input.value = ''
+                    name_input.value = ''
+                    interval_input.value = ''
+
+                url_input.on('keydown.enter', lambda: add_provider())
+                ui.button('Add provider', on_click=add_provider)
+
+            @ui.refreshable
+            def show_providers():
+                providers = store.csaf_providers()
+                if not providers:
+                    ui.label('No CSAF providers configured yet. Add one above to start ingesting vendor advisories.').classes('text-sm text-gray-600')
+                for provider in providers:
+                    every = provider['poll_interval']
+                    every_text = f'{every // 3600} h' if every >= 3600 and every % 3600 == 0 else f'{every // 60} min'
+                    with ui.row().classes('w-full items-center gap-3 border-b py-2 flex-wrap'):
+                        with ui.column().classes('flex-1 min-w-52 gap-1'):
+                            ui.label(provider['name']).classes('font-medium')
+                            ui.label(provider['base_url']).classes('text-xs text-gray-600 break-all')
+                            count = provider['document_count']
+                            status = f"{count} document{'s' if count != 1 else ''} · every {every_text}"
+                            status += f" · last sync {readable_date(provider['last_sync_at'])}" if provider['last_sync_at'] else ' · not synced yet'
+                            ui.label(status).classes('text-xs text-gray-500')
+                            if provider['last_error']:
+                                ui.label(provider['last_error']).classes('text-xs text-red-600')
+                        ui.checkbox('Enabled', value=bool(provider['enabled']), on_change=lambda e, pid=provider['id']: change(lambda: store.set_csaf_provider_enabled(pid, e.value), show_providers.refresh))
+                        ui.button('Remove', on_click=lambda _, p=provider: change(lambda: store.remove_csaf_provider(p['id']), show_providers.refresh)).props('flat dense color=negative')
+            show_providers()
+
         def advisory_panel(state_filter):
             page = {'offset': 0}
             with ui.row().classes('items-end gap-3 flex-wrap'):
@@ -341,6 +463,7 @@ def index():
                 with ui.row().classes('items-end gap-2 flex-wrap'):
                     vendor = ui.input('NVD vendor').props('clearable').classes('w-44')
                     product = ui.input('NVD product').props('clearable').classes('w-44')
+                    source = ui.select({'': 'All sources', 'nvd': 'NVD', 'csaf': 'CSAF'}, value='', label='Source').classes('w-40')
                     ui.button('Apply', on_click=lambda: apply_filters()).props('outline dense')
 
             def apply_filters():
@@ -352,6 +475,7 @@ def index():
                 vendor.value = ''
                 product.value = ''
                 severity.value = ''
+                source.value = ''
                 apply_filters()
             def edit_notes(item):
                 with ui.dialog() as dialog, ui.card().classes('w-full max-w-lg'):
@@ -414,8 +538,8 @@ def index():
                 dialog.open()
             @ui.refreshable
             def show_items():
-                query = dict(search=search.value or '', vendor=vendor.value or '', product=product.value or '', severity=severity.value or '', state=state_filter, scope=scope.value, limit=50, offset=page['offset'])
-                total = store.advisory_count(**{k: query[k] for k in ('search', 'vendor', 'product', 'severity', 'state', 'scope')})
+                query = dict(search=search.value or '', vendor=vendor.value or '', product=product.value or '', severity=severity.value or '', source=source.value or '', state=state_filter, scope=scope.value, limit=50, offset=page['offset'])
+                total = store.advisory_count(**{k: query[k] for k in ('search', 'vendor', 'product', 'severity', 'state', 'scope', 'source')})
                 items = store.advisories(**query)
                 rules = {rule['id']: rule for rule in store.rules_list()} if any(item['rule_ids'] for item in items) else {}
                 with ui.row().classes('w-full items-center gap-2 flex-wrap'):
@@ -436,10 +560,20 @@ def index():
                 elif not items:
                     ui.label('No matching advisories.').classes('text-sm text-gray-600')
                 for item in items:
+                    sources = item.get('sources') or 'nvd'
                     with ui.column().classes('w-full border-b py-3 gap-1'):
                         with ui.row().classes('items-center gap-2 flex-wrap'):
-                            ui.link(item['id'], f"https://nvd.nist.gov/vuln/detail/{item['id']}", new_tab=True).classes('font-semibold text-base')
+                            if 'nvd' in sources:
+                                ui.link(item['id'], f"https://nvd.nist.gov/vuln/detail/{item['id']}", new_tab=True).classes('font-semibold text-base')
+                            elif item.get('csaf_url'):
+                                ui.link(item['id'], item['csaf_url'], new_tab=True).classes('font-semibold text-base')
+                            else:
+                                ui.label(item['id']).classes('font-semibold text-base')
                             ui.badge(item.get('severity') or 'UNRATED')
+                            if sources == 'nvd,csaf':
+                                ui.badge('NVD + CSAF', color='blue')
+                            elif sources == 'csaf':
+                                ui.badge('CSAF', color='deep-orange')
                             if item.get('disposition'):
                                 ui.badge({'not_applicable': 'N/A', 'verified': 'VERIFIED', 'resolved': 'RESOLVED', 'completed': 'COMPLETED'}.get(item['disposition'], item['disposition'].upper()), color='grey')
                             if item.get('changed_since_review'):
@@ -470,14 +604,18 @@ def index():
                                 ui.button('Create rule', on_click=lambda _, cid=item['id']: product_rule(cid)).props('flat dense')
                         if item.get('notes'):
                             ui.label('Note: ' + item['notes']).classes('text-xs text-gray-600 whitespace-pre-wrap')
-                        detail = ui.expansion('View NVD technical details').classes('w-full text-xs')
-                        detail.on_value_change(lambda e, cid=item['id'], exp=detail: load_nvd_detail(exp, cid) if e.value else None)
+                        detail_label = ('View technical details (NVD + CSAF)' if sources == 'nvd,csaf'
+                                        else 'View CSAF technical details' if sources == 'csaf'
+                                        else 'View NVD technical details')
+                        detail = ui.expansion(detail_label).classes('w-full text-xs')
+                        detail.on_value_change(lambda e, cid=item['id'], exp=detail, src=sources: load_detail(exp, cid, src) if e.value else None)
             def move(delta):
                 page['offset'] = max(0, page['offset'] + delta)
                 show_items.refresh()
             for field in (search, vendor, product):
                 field.on('keydown.enter', lambda: apply_filters())
             severity.on_value_change(lambda _: apply_filters())
+            source.on_value_change(lambda _: apply_filters())
             scope.on_value_change(lambda _: apply_filters())
             show_items()
             return show_items.refresh
@@ -503,22 +641,23 @@ def index():
         archive_refresh()
         completed_refresh()
     async def sync_and_refresh():
-        await run_sync()
+        await run_sync(force=True)
         await _sync_task
         inbox_refresh()
         archive_refresh()
         completed_refresh()
-    last_sync = sync_state
+        show_providers.refresh()
+    last_generation = sync_generation
     def refresh_after_background_sync():
-        nonlocal last_sync
-        if sync_state != last_sync:
-            last_sync = sync_state
-            if sync_state.startswith('NVD updated'):
-                inbox_refresh()
-                archive_refresh()
-                completed_refresh()
+        nonlocal last_generation
+        if sync_generation != last_generation:
+            last_generation = sync_generation
+            inbox_refresh()
+            archive_refresh()
+            completed_refresh()
+            show_providers.refresh()
     ui.timer(5, refresh_after_background_sync)
-    tabs.on_value_change(lambda _: (inbox_refresh(), archive_refresh(), completed_refresh(), show_rules.refresh()))
+    tabs.on_value_change(lambda _: (inbox_refresh(), archive_refresh(), completed_refresh(), show_rules.refresh(), show_providers.refresh()))
     archived_tabs.on_value_change(lambda _: (archive_refresh(), completed_refresh()))
 
 
