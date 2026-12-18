@@ -624,6 +624,43 @@ class EnrichmentStoreTest(unittest.TestCase):
         self.assertEqual(app.advisory_count(scope='covered', state='auto_archived'), 1)
         self.assertEqual(app.advisory_count(scope='covered', state='inbox'), 0)
 
+    def test_rule_reevaluation_caches_aliases_once_and_add_products_scopes_to_added(self):
+        cves = [
+            cna_cve(
+                f'CVE-2026-7000{i}',
+                [{'vendor': 'F5', 'product': 'prod_a', 'defaultStatus': 'affected'}],
+                vuln_status='Deferred',
+            )
+            for i in range(4)
+        ] + [
+            cna_cve(
+                'CVE-2026-70099',
+                [{'vendor': 'F5', 'product': 'prod_b', 'defaultStatus': 'affected'}],
+                vuln_status='Deferred',
+            ),
+        ]
+        self._sync_nvd(cves)
+        app.add_coverage('f5')
+
+        # Creating a rule covering 4 CVEs must load approved aliases once, not per CVE.
+        with patch.object(app, '_approved_vendor_aliases', wraps=app._approved_vendor_aliases) as spy_va:
+            rule_id = app.add_rule('exclude', 'f5', 'prod_a', reason='Not deployed')
+            self.assertEqual(spy_va.call_count, 1)
+        self.assertEqual(app.rule_archived_count(rule_id), 4)
+
+        # Adding prod_b to the rule only re-evaluates CVEs matching prod_b (1 CVE, not the 4 prod_a CVEs).
+        with patch.object(app, '_decision', wraps=app._decision) as spy_dec:
+            app.add_products_to_rule(rule_id, ['prod_b'])
+            evaluated_ids = [call.args[1] for call in spy_dec.call_args_list]
+        self.assertEqual(evaluated_ids, ['CVE-2026-70099'])
+        self.assertEqual(app.rule_archived_count(rule_id), 5)
+
+        # Disabled rules skip re-evaluation when appending products.
+        app.set_rule_enabled(rule_id, False)
+        with patch.object(app, '_decision', wraps=app._decision) as spy_dec:
+            app.add_products_to_rule(rule_id, ['prod_c'])
+            self.assertEqual(spy_dec.call_count, 0)
+
 
 class EnrichmentApiTest(unittest.TestCase):
     def setUp(self):

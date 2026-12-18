@@ -1,6 +1,7 @@
 """Conservative advisory suppression rules for NVD configurations and CSAF advisories."""
 
 import fnmatch
+from functools import lru_cache
 import re
 from typing import Any
 
@@ -10,6 +11,13 @@ _HYPHEN_VERSION = re.compile(r"([0-9]+\.[0-9]+(?:\.[0-9]+)*)-([A-Za-z0-9._+~-]+)
 _SUFFIX_LEAD_VERSION = re.compile(r"[vV]?([0-9]+(?:\.[0-9]+)*)")
 _VERS_URI = re.compile(r"vers:[A-Za-z][A-Za-z0-9+.-]*/(.+)\Z")
 _VERS_CONSTRAINT = re.compile(r"(>=|<=|>|<|=|!=)?(.+)\Z")
+_CSAF_WILDCARD_VER = re.compile(r"([0-9]+(?:\.[0-9]+)*)\.x\Z", re.IGNORECASE)
+_CSAF_HOTFIX_VER = re.compile(
+    r"([0-9]+(?:\.[0-9]+)*)(?:\s+HF\s*[0-9]+|\s*\(\s*HF\s*[0-9]+\s+and\s+earlier\s*\))\Z",
+    re.IGNORECASE,
+)
+_CSAF_BARE_HOTFIX = re.compile(r"HF\s*[0-9]+\Z", re.IGNORECASE)
+_CSAF_RANGE_SPLIT = re.compile(r"\s+-\s+")
 _SLUG_NON_IDENT = re.compile(r"[^a-z0-9._-]+")
 _LEADING_V = re.compile(r"[vV]([0-9].*)\Z")
 _MAX_DEPTH = 64
@@ -20,6 +28,7 @@ _UNBOUNDED_LOWER_VERSIONS = frozenset({'', '0', '0.0', '0.0.0', '*', 'unspecifie
 _Bounds = tuple[tuple[int, ...] | None, bool, tuple[int, ...] | None, bool]
 
 
+@lru_cache(maxsize=8192)
 def slugify_identifier(value: str | None) -> str:
     """Normalize a free-form CNA vendor/product string into a CPE-style lowercase slug."""
     if not isinstance(value, str):
@@ -30,12 +39,41 @@ def slugify_identifier(value: str | None) -> str:
     return cleaned if any(ch.isalnum() for ch in cleaned) else ''
 
 
+@lru_cache(maxsize=1024)
+def _split_product_patterns(product_spec: str) -> tuple[str, ...]:
+    patterns: list[str] = []
+    seen: set[str] = set()
+    for item in product_spec.splitlines():
+        cleaned = item.strip()
+        if cleaned:
+            key = cleaned.casefold()
+            if key not in seen:
+                seen.add(key)
+                patterns.append(cleaned)
+    return tuple(patterns)
+
+
+@lru_cache(maxsize=1024)
+def _compiled_patterns(product_spec: str) -> tuple[frozenset[str], tuple[str, ...]]:
+    """Pre-split a rule's product spec into O(1) exact casefolded names and valid glob patterns."""
+    exact: set[str] = set()
+    globs: list[str] = []
+    for pat in _split_product_patterns(product_spec):
+        pat_cf = pat.casefold()
+        if '*' in pat_cf or '?' in pat_cf:
+            if any(ch.isalnum() for ch in pat_cf):
+                globs.append(pat_cf)
+        else:
+            exact.add(pat_cf)
+    return frozenset(exact), tuple(globs)
+
+
 def product_patterns(product_spec: str | list[str] | None) -> list[str]:
     """Return ordered, non-empty product names or glob patterns from a stored rule specification."""
+    if isinstance(product_spec, str):
+        return list(_split_product_patterns(product_spec))
     if isinstance(product_spec, list):
         raw_items = product_spec
-    elif isinstance(product_spec, str):
-        raw_items = product_spec.splitlines()
     else:
         return []
     patterns: list[str] = []
@@ -67,7 +105,14 @@ def product_matches_rule(vendor: str, product: str, rule: dict[str, Any]) -> boo
         return False
     if vendor.casefold() != str(rule.get('vendor', '')).casefold():
         return False
-    return any(pattern_matches(product, pattern) for pattern in product_patterns(rule.get('product')))
+    spec = rule.get('product')
+    if isinstance(spec, str):
+        exact, globs = _compiled_patterns(spec)
+        prod_cf = product.casefold()
+        if prod_cf in exact:
+            return True
+        return any(fnmatch.fnmatchcase(prod_cf, pat) for pat in globs)
+    return any(pattern_matches(product, pattern) for pattern in product_patterns(spec))
 
 
 def parse_deployed_versions(value: str | None) -> list[tuple[int, ...]] | None:
@@ -92,6 +137,9 @@ def parse_deployed_versions(value: str | None) -> list[tuple[int, ...]] | None:
 def _cpe_parts(criteria):
     if not isinstance(criteria, str) or not criteria.startswith('cpe:2.3:'):
         return None
+    if '\\' not in criteria:
+        fields = criteria.split(':')
+        return fields if len(fields) == 13 else None
     fields, field, escaped = [], [], False
     for char in criteria:
         if escaped:
@@ -755,6 +803,69 @@ def _csaf_vuln_remediation_fixes(vulnerability):
     return fixes
 
 
+def _parse_csaf_version_endpoint(token: str) -> tuple[tuple[int, ...], bool] | None:
+    """Parse one endpoint of a CSAF product_version string into (base_version, must_widen_upper).
+
+    Hotfix suffixes (e.g. '10.2.4 HF11', '11.5.1 (HF2 and earlier)') and '.x' wildcards ('15.x')
+    return must_widen_upper=True so the upper bound conservatively covers the entire base release
+    (< next(base_version)) without assuming any ordering among hotfixes on that release.
+    """
+    cleaned = token.strip()
+    if not cleaned:
+        return None
+    exact = _advisory_version(cleaned)
+    if exact is not None:
+        return exact, False
+    for pattern in (_CSAF_WILDCARD_VER, _CSAF_HOTFIX_VER):
+        hit = pattern.fullmatch(cleaned)
+        if hit:
+            ver = _version(hit.group(1))
+            return (ver, True) if ver is not None else None
+    return None
+
+
+def _parse_csaf_product_version_ranges(text: str) -> list[_Bounds] | None:
+    """Conservatively parse CSAF product_version text (lists, hyphen ranges, hotfix envelopes, .x wildcards)."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    intervals: list[_Bounds] = []
+    for raw_part in text.split(','):
+        part = raw_part.strip()
+        if not part:
+            return None
+        sides = _CSAF_RANGE_SPLIT.split(part)
+        if len(sides) == 1:
+            ep = _parse_csaf_version_endpoint(sides[0])
+            if ep is None:
+                return None
+            ver, widen = ep
+            if widen:
+                intervals.append((ver, False, ver[:-1] + (ver[-1] + 1,), True))
+            else:
+                intervals.append((ver, False, ver, False))
+        elif len(sides) == 2:
+            left = _parse_csaf_version_endpoint(sides[0])
+            if left is None:
+                return None
+            lo_ver, _ = left
+            if _CSAF_BARE_HOTFIX.fullmatch(sides[1].strip()) and _CSAF_HOTFIX_VER.fullmatch(sides[0].strip()):
+                hi_ver, hi_widen = lo_ver, True
+            else:
+                right = _parse_csaf_version_endpoint(sides[1])
+                if right is None:
+                    return None
+                hi_ver, hi_widen = right
+            if _compare(lo_ver, hi_ver) > 0:
+                return None
+            if hi_widen:
+                intervals.append((lo_ver, False, hi_ver[:-1] + (hi_ver[-1] + 1,), True))
+            else:
+                intervals.append((lo_ver, False, hi_ver, False))
+        else:
+            return None
+    return intervals or None
+
+
 def _csaf_node_raw_ranges(node: dict[str, Any]) -> list[_Bounds] | None:
     """Extract raw numeric version interval(s) from a CSAF product_version_range or product_version node."""
     category = node.get('category')
@@ -764,9 +875,7 @@ def _csaf_node_raw_ranges(node: dict[str, Any]) -> list[_Bounds] | None:
     if category == 'product_version_range':
         return parse_vers_ranges(name)
     if category == 'product_version':
-        ver = _advisory_version(name)
-        if ver is not None:
-            return [(ver, False, ver, False)]
+        return _parse_csaf_product_version_ranges(name)
     return None
 
 

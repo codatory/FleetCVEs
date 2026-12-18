@@ -211,6 +211,26 @@ class WebApiTest(unittest.TestCase):
             'BIG-IP · Deployed version(s) 17.1.3.1 · f5 · 2 patterns',
         )
 
+    def test_format_inbox_reasons_distinguishes_deployed_version_hits_from_unruled_products(self):
+        active_rules = [
+            {'id': 1, 'name': 'BIG-IP', 'kind': 'deployed', 'vendor': 'f5', 'product': 'big-ip_dns\nbig-ip', 'minimum_version': '17.1.3.6, 17.5.1.10', 'enabled': 1},
+            {'id': 2, 'name': 'Disabled', 'kind': 'deployed', 'vendor': 'f5', 'product': 'f5_ai_gateway', 'minimum_version': '1.0', 'enabled': 0},
+        ]
+        # Single product matched by an enabled deployed rule -> clearly states rule matched, version may be affected
+        affected, unruled = web.format_inbox_reasons(['f5/big-ip_dns'], active_rules)
+        self.assertEqual(affected, 'May affect BIG-IP (Deployed 17.1.3.6, 17.5.1.10): f5 / big-ip_dns')
+        self.assertIsNone(unruled)
+
+        # Product with only a disabled rule or no rule -> shown as "No rule yet"
+        affected2, unruled2 = web.format_inbox_reasons(['f5/f5_ai_gateway'], active_rules)
+        self.assertIsNone(affected2)
+        self.assertEqual(unruled2, 'No rule yet: f5 / f5_ai_gateway')
+
+        # Mixed advisory shows both clearly
+        affected3, unruled3 = web.format_inbox_reasons(['f5/big-ip_dns', 'f5/f5os'], active_rules)
+        self.assertIn('May affect BIG-IP', affected3)
+        self.assertEqual(unruled3, 'No rule yet: f5 / f5os')
+
 
 if __name__ == '__main__':
     unittest.main()

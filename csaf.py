@@ -337,12 +337,11 @@ def _severity_from_score(score, rank):
     return None
 
 
-def document_severity(document):
-    """Worst CVSS severity across vulnerabilities, preferring newer CVSS versions per vulnerability."""
+def document_severity(document, *, cve_id=None):
+    """Worst CVSS severity across matching vulnerabilities, preferring newer CVSS versions per vulnerability."""
     worst = None
-    for vulnerability in document.get('vulnerabilities') or []:
-        if not isinstance(vulnerability, dict):
-            continue
+    vulns = _matching_vulnerabilities(document, cve_id) if cve_id else _vulnerabilities(document)
+    for vulnerability in vulns:
         vuln_best = None
         for score in vulnerability.get('scores') or []:
             if not isinstance(score, dict):
@@ -361,6 +360,58 @@ def document_severity(document):
         if vuln_best and (worst is None or vuln_best[1] > worst[0]):
             worst = (vuln_best[1], vuln_best[2])
     return worst[1] if worst else None
+
+
+def document_scores(document, *, cve_id=None, product_limit=6) -> list[dict[str, Any]]:
+    """Deduplicated CVSS score records from matching vulnerabilities with resolved product names."""
+    names = _product_names(document)
+    items: list[tuple[tuple[int, int], float, dict[str, Any]]] = []
+    seen: set[tuple[str, Any, str | None, str | None]] = set()
+    for vulnerability in _matching_vulnerabilities(document, cve_id):
+        for score in vulnerability.get('scores') or []:
+            if not isinstance(score, dict):
+                continue
+            raw_pids = score.get('products')
+            pids = raw_pids if isinstance(raw_pids, list) else [raw_pids] if isinstance(raw_pids, str) else []
+            resolved: list[str] = []
+            seen_prods: set[str] = set()
+            for pid in pids:
+                if not isinstance(pid, (str, int, float)):
+                    continue
+                label = names.get(str(pid), str(pid))
+                if label not in seen_prods:
+                    seen_prods.add(label)
+                    resolved.append(label)
+            for key, value in score.items():
+                if not isinstance(value, dict) or not str(key).lower().startswith('cvss'):
+                    continue
+                if 'baseScore' not in value and 'baseSeverity' not in value:
+                    continue
+                rank = _score_rank(key, value)
+                severity = _severity_from_score(value, rank)
+                base_score = value.get('baseScore')
+                if isinstance(base_score, bool) or not isinstance(base_score, (int, float)):
+                    base_score = None
+                version = str(value.get('version') or (f'{rank[0]}.{rank[1]}' if rank[0] else key))
+                vector = _text(value.get('vectorString'))
+                dedup_key = (version, base_score, severity, vector)
+                if dedup_key in seen:
+                    continue
+                seen.add(dedup_key)
+                items.append((
+                    rank,
+                    float(base_score) if base_score is not None else -1.0,
+                    {
+                        'version': version,
+                        'base_score': base_score,
+                        'base_severity': severity,
+                        'vector': vector,
+                        'products': resolved[:product_limit],
+                        'product_count': len(resolved),
+                    },
+                ))
+    items.sort(key=lambda entry: (entry[0], entry[1]), reverse=True)
+    return [entry[2] for entry in items]
 
 
 def document_summary(document):

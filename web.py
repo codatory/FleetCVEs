@@ -479,6 +479,66 @@ def uncovered_summary(uncovered: list[str] | None, limit: int = 4) -> str:
     return 'Uncovered: ' + ', '.join(shown) + suffix
 
 
+def inbox_reason_parts(
+    uncovered: list[str] | None,
+    active_rules: list[dict[str, Any]],
+) -> tuple[list[tuple[str, list[dict[str, Any]]]], list[str]]:
+    """Split uncovered 'vendor/product' items into (matched_version_rules, unruled_products).
+
+    Items matching an enabled rule (e.g. a deployed/baseline/older version rule) stayed in the
+    Inbox because the configured version is affected or could not be safely ruled out — not because
+    no rule exists for the product.
+    """
+    matched_rules: list[tuple[str, list[dict[str, Any]]]] = []
+    unruled: list[str] = []
+    enabled = [r for r in active_rules if r.get('enabled', True)]
+    for entry in uncovered or ():
+        if '/' in entry:
+            vendor, product = entry.split('/', 1)
+            hits = [r for r in enabled if rules_engine.product_matches_rule(vendor, product, r)]
+        else:
+            hits = []
+        if hits:
+            matched_rules.append((entry, hits))
+        else:
+            unruled.append(entry)
+    return matched_rules, unruled
+
+
+def format_inbox_reasons(
+    uncovered: list[str] | None,
+    active_rules: list[dict[str, Any]],
+    limit: int = 3,
+) -> tuple[str | None, str | None]:
+    """Return (affected_rule_line, unruled_line) explaining why an Inbox item was not auto-filed."""
+    matched_rules, unruled = inbox_reason_parts(uncovered, active_rules)
+    affected_line: str | None = None
+    unruled_line: str | None = None
+    if matched_rules:
+        if len(matched_rules) == 1:
+            entry, hits = matched_rules[0]
+            rule_labels = ', '.join(rule_short_label(r) for r in hits)
+            affected_line = f"May affect {rule_labels}: {entry.replace('/', ' / ', 1)}"
+        else:
+            shown = [entry.replace('/', ' / ', 1) for entry, _ in matched_rules[:limit]]
+            suffix = f' +{len(matched_rules) - limit} more' if len(matched_rules) > limit else ''
+            seen_ids: set[Any] = set()
+            rule_names: list[str] = []
+            for _, hits in matched_rules:
+                for r in hits:
+                    key = r.get('id', rule_short_label(r))
+                    if key not in seen_ids:
+                        seen_ids.add(key)
+                        rule_names.append((r.get('name') or '').strip() or rule_short_label(r))
+            rules_txt = ', '.join(rule_names[:limit]) + (f' +{len(rule_names) - limit}' if len(rule_names) > limit else '')
+            affected_line = f"May affect ({rules_txt}): {', '.join(shown)}{suffix}"
+    if unruled:
+        shown = [item.replace('/', ' / ', 1) for item in unruled[:limit]]
+        suffix = f' +{len(unruled) - limit} more' if len(unruled) > limit else ''
+        unruled_line = 'No rule yet: ' + ', '.join(shown) + suffix
+    return affected_line, unruled_line
+
+
 def rule_short_label(rule: dict[str, Any]) -> str:
     """Short label for dropdowns and product badges."""
     name = (rule.get('name') or '').strip()
@@ -520,891 +580,1395 @@ def change(action, refresh):
         return False
 
 
-def show_nvd_detail(cve_id):
+_SEVERITY_STYLES: dict[str, tuple[str, str]] = {
+    'CRITICAL': ('CRITICAL', 'bg-red-700 text-white'),
+    'HIGH': ('HIGH', 'bg-orange-700 text-white'),
+    'MEDIUM': ('MEDIUM', 'bg-amber-600 text-white'),
+    'LOW': ('LOW', 'bg-slate-600 text-white'),
+    'NONE': ('NONE', 'bg-slate-300 text-gray-900'),
+}
+
+_RULE_KIND_BADGE: dict[str, tuple[str, str]] = {
+    'deployed': ('Deployed', 'bg-blue-100 text-blue-900 border border-blue-200'),
+    'exclude': ('Not deployed', 'bg-gray-200 text-gray-900 border border-gray-300'),
+    'baseline': ('Baseline', 'bg-indigo-100 text-indigo-900 border border-indigo-200'),
+    'older': ('Older retired', 'bg-purple-100 text-purple-900 border border-purple-200'),
+}
+
+
+def _short_date(value: str | None) -> str:
+    if not value:
+        return '—'
+    try:
+        dt = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        return dt.strftime('%b %d, %Y').replace(' 0', ' ')
+    except ValueError:
+        return readable_date(value)
+
+
+_VENDOR_SEVERITY_STYLES: dict[str, str] = {
+    'CRITICAL': 'bg-red-50 text-red-900 border border-red-400',
+    'HIGH': 'bg-orange-50 text-orange-900 border border-orange-400',
+    'MEDIUM': 'bg-amber-50 text-amber-950 border border-amber-400',
+    'LOW': 'bg-slate-100 text-slate-800 border border-slate-400',
+    'NONE': 'bg-gray-100 text-gray-800 border border-gray-300',
+}
+
+
+def _severity_pill(severity: str | None, csaf_severity: str | None = None) -> None:
+    nvd_key = (severity or '').upper()
+    csaf_key = (csaf_severity or '').upper()
+    if not nvd_key and csaf_key in _SEVERITY_STYLES:
+        label, cls = _SEVERITY_STYLES[csaf_key]
+        ui.label(f'Vendor: {label}').classes(f'{cls} text-xs font-bold px-2 py-0.5 rounded shrink-0').tooltip(f'Vendor CSAF severity: {label}')
+        return
+    label, cls = _SEVERITY_STYLES.get(nvd_key, ('UNRATED', 'bg-gray-200 text-gray-800'))
+    pill = ui.label(label).classes(f'{cls} text-xs font-bold px-2 py-0.5 rounded shrink-0')
+    if csaf_key and csaf_key != nvd_key and csaf_key in _VENDOR_SEVERITY_STYLES:
+        pill.tooltip(f'NVD severity: {label}')
+        v_cls = _VENDOR_SEVERITY_STYLES[csaf_key]
+        ui.label(f'Vendor: {csaf_key}').classes(f'{v_cls} text-xs font-bold px-2 py-0.5 rounded shrink-0').tooltip(
+            f'Vendor CSAF severity: {csaf_key} (NVD: {label})'
+        )
+
+
+def _header_status_text() -> str:
+    if enrich_state and ('Enriching' in enrich_state or 'Learning' in enrich_state):
+        return enrich_state
+    if sync_state.startswith('Syncing'):
+        return sync_state
+    if sync_state.startswith('Sync failed'):
+        return 'Sync failed'
+    if sync_state.startswith('Sync complete'):
+        return sync_state.split(' · ', 1)[0]
+    return sync_state
+
+
+def _header_status_tooltip() -> str:
+    parts = [sync_state]
+    if enrich_state:
+        parts.append(enrich_state)
+    return ' · '.join(p for p in parts if p)
+
+
+def show_nvd_detail(cve_id: str) -> None:
     try:
         cve = store.advisory_detail(cve_id)
     except ValueError as exc:
-        ui.label(str(exc)).classes('text-sm text-gray-600')
+        ui.label(str(exc)).classes('text-sm text-gray-700')
         return
     if not isinstance(cve, dict):
-        ui.label('No NVD details available.').classes('text-sm text-gray-600')
+        ui.label('No NVD details available.').classes('text-sm text-gray-700')
         return
-    ui.label('Source and scoring').classes('font-semibold mt-2')
-    ui.label(f"NVD source: {cve.get('sourceIdentifier') or '—'} · Status: {cve.get('vulnStatus') or '—'}").classes('text-sm')
-    ui.label(f"Published: {cve.get('published') or '—'} · Modified: {cve.get('lastModified') or '—'}").classes('text-xs text-gray-600 break-all')
-    metrics_map = cve.get('metrics')
-    if isinstance(metrics_map, dict):
-        for key, metrics in metrics_map.items():
-            for metric in metrics or []:
-                if not isinstance(metric, dict):
-                    continue
-                raw_data = metric.get('cvssData')
-                data = raw_data if isinstance(raw_data, dict) else {}
-                ui.label(f"{key}: {data.get('baseScore', '—')} {data.get('baseSeverity') or metric.get('baseSeverity') or ''} · {data.get('vectorString', '—')} ({metric.get('type', '—')})").classes('text-sm break-all')
-    for weakness in cve.get('weaknesses') or []:
-        if not isinstance(weakness, dict):
-            continue
-        desc = weakness.get('description') or []
-        ui.label('CWE: ' + ', '.join(d.get('value', '') for d in desc if isinstance(d, dict) and d.get('lang') == 'en')).classes('text-sm')
-    ui.label('Affected configurations').classes('font-semibold mt-2')
-    active_rules = [rule for rule in store.rules_list(include_stats=False) if rule.get('enabled')]
-    monitored_vendors = {v['vendor'].casefold() for v in store.coverage()}
 
-    def show_node(node, depth=0, negated=False):
-        if depth > _MAX_NODE_DEPTH or not isinstance(node, dict):
-            return
-        is_negated = negated or bool(node.get('negate'))
-        with ui.column().classes('ml-4 border-l pl-3 gap-1'):
-            ui.label(f"{node.get('operator', 'OR')}" + (' · NOT' if node.get('negate') else '')).classes('text-sm font-medium')
-            for match in node.get('cpeMatch') or []:
-                if not isinstance(match, dict):
+    with ui.column().classes('w-full gap-3'):
+        with ui.column().classes('w-full bg-gray-50 border border-gray-200 rounded-md p-3 gap-1'):
+            ui.label('Source & scoring').classes('text-xs font-bold uppercase tracking-wide text-gray-700')
+            ui.label(f"CNA: {cve.get('sourceIdentifier') or '—'} · Status: {cve.get('vulnStatus') or '—'}").classes('text-sm text-gray-900 break-words')
+            ui.label(f"Published {readable_date(cve.get('published'))} · Modified {readable_date(cve.get('lastModified'))}").classes('text-xs text-gray-700')
+            metrics_map = cve.get('metrics')
+            if isinstance(metrics_map, dict):
+                for key, metrics in metrics_map.items():
+                    for metric in metrics or []:
+                        if not isinstance(metric, dict):
+                            continue
+                        raw_data = metric.get('cvssData')
+                        data = raw_data if isinstance(raw_data, dict) else {}
+                        sev = data.get('baseSeverity') or metric.get('baseSeverity') or ''
+                        ui.label(
+                            f"{key}: {data.get('baseScore', '—')} {sev} · {data.get('vectorString', '—')} ({metric.get('type', '—')})"
+                        ).classes('font-mono text-xs text-gray-800 break-all')
+            cwes: list[str] = []
+            for weakness in cve.get('weaknesses') or []:
+                if not isinstance(weakness, dict):
                     continue
-                bounds = ', '.join(f'{key}: {match[key]}' for key in ('versionStartIncluding', 'versionStartExcluding', 'versionEndIncluding', 'versionEndExcluding') if key in match)
-                text = f"{'Affected' if match.get('vulnerable') else 'Required context'}: {match.get('criteria', '—')}" + (f' · {bounds}' if bounds else '')
-                status, rule_id = ('uncovered', None) if is_negated else rules_engine.match_status(match, active_rules, monitored_vendors)
-                if status == 'covered':
-                    ui.label(f'{text} · covered by rule #{rule_id}').classes('font-mono text-xs break-all line-through text-gray-400')
-                elif status == 'unmonitored':
-                    ui.label(f'{text} · unmonitored vendor').classes('font-mono text-xs break-all text-gray-400')
-                else:
-                    ui.label(text).classes('font-mono text-xs break-all')
-            for child in node.get('children') or []:
-                show_node(child, depth + 1, is_negated)
+                for d in weakness.get('description') or []:
+                    if isinstance(d, dict) and d.get('lang') == 'en' and d.get('value'):
+                        cwes.append(str(d['value']))
+            if cwes:
+                ui.label('CWE: ' + ', '.join(dict.fromkeys(cwes))).classes('text-sm text-gray-800')
 
-    configurations = cve.get('configurations') or []
-    for configuration in configurations:
-        if not isinstance(configuration, dict):
-            continue
-        for node in configuration.get('nodes') or []:
-            show_node(node)
-    if not configurations:
-        ui.label('No affected CPE configuration supplied by NVD.').classes('text-sm')
-    if cve.get('affected'):
-        v_aliases, p_aliases = store.approved_alias_maps()
-        cna_entries = rules_engine.nvd_affected_entries(cve, v_aliases, p_aliases)
-        ui.label('CNA affected products (CVE 5.0)').classes('font-semibold mt-2')
-        if configurations:
-            ui.label('Informational — NVD CPE configurations (or linked CSAF) take precedence for rule evaluation.').classes('text-xs text-gray-500')
-        if not cna_entries:
-            ui.label('CNA affected data declares no affected products.').classes('text-sm text-gray-600')
-        else:
-            for entry in cna_entries[:50]:
-                vendor_name = entry.get('vendor') or '—'
-                product_name = entry.get('product') or '—'
-                raw_label = f"{entry.get('raw_vendor') or '—'} / {entry.get('raw_product') or '—'}"
-                canon_label = f'{vendor_name} / {product_name}'
-                mapped_note = f' (CNA: {raw_label})' if raw_label.casefold() != canon_label.casefold() else ''
-                src_tag = 'CPE' if entry.get('source') == 'nvd_affected_cpe' else 'CNA'
-                mods = entry.get('modules') or []
-                mod_note = f" · modules: {', '.join(mods[:4])}" + (f' +{len(mods) - 4} more' if len(mods) > 4 else '') if mods else ''
-                text = f"[{src_tag}] {canon_label}{mapped_note}{mod_note} · {entry.get('range_text') or 'unspecified versions'}"
-                if entry.get('cna_source'):
-                    text += f" · source: {entry['cna_source']}"
-                status, rule_id = rules_engine.nvd_affected_entry_status(entry, active_rules, monitored_vendors)
-                if status == 'covered':
-                    ui.label(f'{text} · covered by rule #{rule_id}').classes('font-mono text-xs break-all line-through text-gray-400')
-                elif status == 'unmonitored':
-                    ui.label(f'{text} · unmonitored vendor').classes('font-mono text-xs break-all text-gray-400')
-                else:
-                    ui.label(text).classes('font-mono text-xs break-all')
-            if len(cna_entries) > 50:
-                ui.label(f'+{len(cna_entries) - 50} more CNA affected entries').classes('text-xs text-gray-500')
-    references = cve.get('references') or []
-    if references:
-        ui.label('References').classes('font-semibold mt-2')
-        for reference in references:
-            if not isinstance(reference, dict):
-                continue
-            url = reference.get('url') or ''
-            if isinstance(url, str) and url.startswith(('https://', 'http://')):
-                ui.link(url, url, new_tab=True).classes('text-sm break-all')
+        active_rules = [rule for rule in store.rules_list(include_stats=False) if rule.get('enabled')]
+        monitored_vendors = {v['vendor'].casefold() for v in store.coverage()}
+        configurations = cve.get('configurations') or []
 
-def show_csaf_detail(cve_id):
-    documents = store.csaf_details(cve_id)
-    ui.label('CSAF advisories').classes('font-semibold mt-2')
-    if not documents:
-        ui.label('No CSAF documents are linked to this advisory.').classes('text-sm')
-        return
-    for doc in documents:
-        with ui.column().classes('ml-1 gap-1.5 border-l pl-3'):
-            ui.label(doc.get('title') or doc['tracking_id']).classes('text-sm font-medium')
-            meta = f"{doc.get('publisher') or '—'} · {doc['tracking_id']}"
-            if doc.get('status'):
-                meta += f" · {doc['status']}"
-            ui.label(meta).classes('text-xs')
-            dates = f"Published {readable_date(doc.get('initial_release'))} · Updated {readable_date(doc.get('current_release'))}"
-            if doc.get('severity'):
-                dates += f" · {doc['severity']}"
-            ui.label(dates).classes('text-xs text-gray-600')
-            shown_text: set[str] = set()
-            for threat in doc.get('threats') or []:
-                details = (threat.get('details') or '').strip()
-                if not details:
-                    continue
-                shown_text.add(' '.join(details.split()).casefold())
-                label = (threat.get('category') or 'Threat').replace('_', ' ').capitalize()
-                with ui.column().classes('w-full bg-blue-50 rounded px-2 py-1 gap-0.5'):
-                    ui.label(label).classes('text-xs font-semibold text-blue-900')
-                    ui.label(details).classes('text-xs text-blue-950 whitespace-pre-wrap')
-            for note in doc.get('notes') or []:
-                text = (note.get('text') or '').strip()
-                if not text:
-                    continue
-                norm = ' '.join(text.split()).casefold()
-                if norm in shown_text:
-                    continue
-                shown_text.add(norm)
-                heading = note.get('title') or (note.get('category') or 'Note').replace('_', ' ').capitalize()
-                ui.label(heading).classes('text-xs font-semibold mt-1')
-                ui.label(text).classes('text-xs text-gray-800 whitespace-pre-wrap')
-            statuses = doc.get('product_status') or {}
-            if statuses:
-                ui.label('Product status').classes('text-xs font-semibold mt-1')
-                for status, info in statuses.items():
-                    sample = info.get('sample') or []
-                    count = info.get('count', 0)
-                    extra = f' (+{count - len(sample)} more)' if count > len(sample) else ''
-                    label = status.replace('_', ' ')
-                    line = f"{label}: {count}" + (f" · {', '.join(sample)}{extra}" if sample else '')
-                    ui.label(line).classes('text-xs break-words')
-            remediations = doc.get('remediations') or []
-            if remediations:
-                ui.label('Remediations').classes('text-xs font-semibold mt-1')
-                for remediation in remediations:
-                    text = (remediation.get('category') or 'Remediation').replace('_', ' ')
-                    if remediation.get('fixed_version'):
-                        text += f" · fixed in {remediation['fixed_version']}"
-                    url = remediation.get('url')
-                    if url:
-                        ui.link(text, url, new_tab=True).classes('text-xs font-medium break-all')
+        def show_node(node: Any, depth: int = 0, negated: bool = False) -> None:
+            if depth > _MAX_NODE_DEPTH or not isinstance(node, dict):
+                return
+            is_negated = negated or bool(node.get('negate'))
+            with ui.column().classes('ml-3 border-l-2 border-gray-300 pl-3 gap-1 w-full'):
+                ui.label(f"{node.get('operator', 'OR')}" + (' · NOT' if node.get('negate') else '')).classes('text-xs font-semibold text-gray-700')
+                for match in node.get('cpeMatch') or []:
+                    if not isinstance(match, dict):
+                        continue
+                    bounds = ', '.join(
+                        f'{k}: {match[k]}'
+                        for k in ('versionStartIncluding', 'versionStartExcluding', 'versionEndIncluding', 'versionEndExcluding')
+                        if k in match
+                    )
+                    prefix_lbl = 'Affected' if match.get('vulnerable') else 'Context'
+                    text = f"{prefix_lbl}: {match.get('criteria', '—')}" + (f' · {bounds}' if bounds else '')
+                    status, rule_id = ('uncovered', None) if is_negated else rules_engine.match_status(match, active_rules, monitored_vendors)
+                    if status == 'covered':
+                        ui.label(f'{text} · rule #{rule_id}').classes('font-mono text-xs break-all line-through text-gray-500')
+                    elif status == 'unmonitored':
+                        ui.label(f'{text} · unmonitored').classes('font-mono text-xs break-all text-gray-500')
                     else:
-                        ui.label(text).classes('text-xs font-medium')
-                    if remediation.get('details'):
-                        ui.label(remediation['details']).classes('text-xs text-gray-800 whitespace-pre-wrap ml-2')
+                        ui.label(text).classes('font-mono text-xs break-all text-gray-900')
+                for child in node.get('children') or []:
+                    show_node(child, depth + 1, is_negated)
+
+        if configurations:
+            with ui.expansion(f'NVD CPE configurations ({len(configurations)})', value=True).classes('w-full border border-gray-300 rounded-md text-sm bg-white'):
+                for configuration in configurations:
+                    if isinstance(configuration, dict):
+                        for node in configuration.get('nodes') or []:
+                            show_node(node)
+        else:
+            ui.label('No NVD CPE configurations supplied yet.').classes('text-sm text-gray-700')
+
+        if cve.get('affected'):
+            v_aliases, p_aliases = store.approved_alias_maps()
+            cna_entries = rules_engine.nvd_affected_entries(cve, v_aliases, p_aliases)
+            title = f'CNA affected products ({len(cna_entries)})'
+            with ui.expansion(title, value=not configurations).classes('w-full border border-gray-300 rounded-md text-sm bg-white'):
+                if configurations:
+                    ui.label('Informational — NVD CPE configurations or linked CSAF take precedence.').classes('text-xs text-gray-600 mb-1')
+                if not cna_entries:
+                    ui.label('CNA affected data declares no affected products.').classes('text-sm text-gray-700')
+                else:
+                    for entry in cna_entries[:50]:
+                        vendor_name = entry.get('vendor') or '—'
+                        product_name = entry.get('product') or '—'
+                        raw_label = f"{entry.get('raw_vendor') or '—'} / {entry.get('raw_product') or '—'}"
+                        canon_label = f'{vendor_name} / {product_name}'
+                        mapped_note = f' (CNA: {raw_label})' if raw_label.casefold() != canon_label.casefold() else ''
+                        src_tag = 'CPE' if entry.get('source') == 'nvd_affected_cpe' else 'CNA'
+                        mods = entry.get('modules') or []
+                        mod_note = f" · modules: {', '.join(mods[:4])}" + (f' +{len(mods) - 4} more' if len(mods) > 4 else '') if mods else ''
+                        text = f"[{src_tag}] {canon_label}{mapped_note}{mod_note} · {entry.get('range_text') or 'unspecified versions'}"
+                        status, rule_id = rules_engine.nvd_affected_entry_status(entry, active_rules, monitored_vendors)
+                        if status == 'covered':
+                            ui.label(f'{text} · rule #{rule_id}').classes('font-mono text-xs break-all line-through text-gray-500')
+                        elif status == 'unmonitored':
+                            ui.label(f'{text} · unmonitored').classes('font-mono text-xs break-all text-gray-500')
+                        else:
+                            ui.label(text).classes('font-mono text-xs break-all text-gray-900')
+                    if len(cna_entries) > 50:
+                        ui.label(f'+{len(cna_entries) - 50} more CNA entries').classes('text-xs text-gray-600')
+
+        references = [
+            ref['url'] for ref in (cve.get('references') or [])
+            if isinstance(ref, dict) and isinstance(ref.get('url'), str) and ref['url'].startswith(('https://', 'http://'))
+        ]
+        if references:
+            with ui.expansion(f'References ({len(references)})', value=False).classes('w-full border border-gray-300 rounded-md text-sm bg-white'):
+                for url in references[:30]:
+                    ui.link(url, url, new_tab=True).classes('text-sm text-blue-800 break-all block py-0.5')
+
+
+def show_csaf_detail(cve_id: str) -> None:
+    documents = store.csaf_details(cve_id)
+    if not documents:
+        ui.label('No CSAF documents are linked to this advisory.').classes('text-sm text-gray-700')
+        return
+    affected_docs = [
+        d['tracking_id'] for d in documents
+        if (d.get('status') or '').casefold() != 'superseded'
+        and ((d.get('product_status') or {}).get('known_affected') or (d.get('product_status') or {}).get('first_affected'))
+    ]
+    not_affected_docs = [
+        d['tracking_id'] for d in documents
+        if (d.get('status') or '').casefold() != 'superseded' and d.get('not_affected_only')
+    ]
+    with ui.column().classes('w-full gap-3'):
+        if affected_docs and not_affected_docs:
+            with ui.column().classes('w-full bg-amber-50 border border-amber-300 rounded-md p-3 gap-0.5'):
+                ui.label('Conflicting vendor advisories').classes('text-xs font-bold text-amber-950')
+                ui.label(
+                    f"{', '.join(affected_docs)} reports affected products while {', '.join(not_affected_docs)} reports not affected. "
+                    'Affected advisories are shown first.'
+                ).classes('text-xs text-amber-950 break-words')
+
+        for doc in documents:
+            statuses = doc.get('product_status') or {}
+            is_superseded = (doc.get('status') or '').casefold() == 'superseded'
+            is_not_affected_only = bool(doc.get('not_affected_only'))
+            has_affected = bool(statuses.get('known_affected') or statuses.get('first_affected'))
+            has_fixed = bool(statuses.get('fixed') or statuses.get('first_fixed'))
+            card_cls = 'bg-gray-50 border-gray-200' if (is_superseded or is_not_affected_only) else 'bg-white border-gray-300'
+
             refs = doc.get('references') or []
-            if refs:
-                ui.label('References').classes('text-xs font-semibold mt-1')
-                for url in refs:
-                    ui.link(url, url, new_tab=True).classes('text-xs break-all')
+            article_url = next(
+                (u for u in refs if isinstance(u, str) and u.startswith(('https://', 'http://')) and not u.lower().endswith(('.json', '.csaf'))),
+                None,
+            )
 
+            with ui.column().classes(f'w-full border rounded-md p-3 gap-2 {card_cls}'):
+                with ui.row().classes('w-full items-start justify-between gap-2'):
+                    with ui.column().classes('gap-0.5 flex-1 min-w-0'):
+                        with ui.row().classes('items-center gap-1.5 flex-wrap'):
+                            ui.label(doc.get('title') or doc['tracking_id']).classes('text-sm font-semibold text-gray-900 break-words')
+                            if is_superseded:
+                                ui.label('SUPERSEDED').classes('text-xs font-bold px-1.5 py-0.5 rounded bg-gray-200 text-gray-700')
+                            elif has_affected:
+                                ui.label('AFFECTED').classes('text-xs font-bold px-1.5 py-0.5 rounded bg-rose-100 text-rose-900 border border-rose-300')
+                            elif has_fixed:
+                                ui.label('FIXED').classes('text-xs font-bold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-900 border border-emerald-300')
+                            elif is_not_affected_only:
+                                ui.label('NOT AFFECTED').classes('text-xs font-bold px-1.5 py-0.5 rounded bg-slate-200 text-slate-800')
+                        meta = f"{doc.get('publisher') or '—'} · {doc['tracking_id']}"
+                        if doc.get('status'):
+                            meta += f" · {doc['status']}"
+                        ui.label(meta).classes('text-xs font-medium text-gray-700')
+                        dates = f"Published {readable_date(doc.get('initial_release'))} · Updated {readable_date(doc.get('current_release'))}"
+                        if doc.get('severity'):
+                            dates += f" · {doc['severity']}"
+                        ui.label(dates).classes('text-xs text-gray-600')
+                    with ui.row().classes('items-center gap-2 shrink-0'):
+                        if article_url:
+                            ui.link('Advisory ↗', article_url, new_tab=True).classes('text-xs font-semibold text-blue-800')
+                        if (doc.get('url') or '').startswith(('https://', 'http://')):
+                            ui.link('CSAF JSON ↗' if article_url else 'Open ↗', doc['url'], new_tab=True).classes('text-xs font-medium text-gray-700 hover:text-blue-800')
 
-def load_detail(expansion, cve_id, sources):
-    expansion.clear()
-    with expansion:
-        if 'csaf' in sources:
-            show_csaf_detail(cve_id)
-        if 'nvd' in sources:
-            show_nvd_detail(cve_id)
+                scores = doc.get('scores') or []
+                if scores:
+                    with ui.column().classes('w-full bg-gray-50 border border-gray-200 rounded p-2.5 gap-0.5'):
+                        ui.label('Vendor CVSS score').classes('text-xs font-bold uppercase tracking-wide text-gray-700')
+                        for sc in scores:
+                            score_val = sc.get('base_score')
+                            sev_val = sc.get('base_severity') or ''
+                            vec = sc.get('vector') or ''
+                            line = f"CVSS {sc.get('version') or '—'}: {score_val if score_val is not None else '—'} {sev_val}".strip()
+                            if vec:
+                                line += f' · {vec}'
+                            ui.label(line).classes('font-mono text-xs text-gray-900 break-all')
 
+                shown_text: set[str] = set()
+                for threat in doc.get('threats') or []:
+                    details = (threat.get('details') or '').strip()
+                    if not details:
+                        continue
+                    shown_text.add(' '.join(details.split()).casefold())
+                    label = (threat.get('category') or 'Threat').replace('_', ' ').capitalize()
+                    with ui.column().classes('w-full bg-blue-50 border border-blue-200 rounded p-2.5 gap-0.5'):
+                        ui.label(label).classes('text-xs font-bold text-blue-950')
+                        ui.label(details).classes('text-sm text-blue-950 whitespace-pre-wrap break-words')
+
+                if statuses:
+                    with ui.column().classes('w-full gap-1'):
+                        ui.label('Product status').classes('text-xs font-bold uppercase tracking-wide text-gray-700')
+                        for status_key, info in statuses.items():
+                            sample = info.get('sample') or []
+                            count = info.get('count', 0)
+                            extra = f' (+{count - len(sample)} more)' if count > len(sample) else ''
+                            lbl = status_key.replace('_', ' ').capitalize()
+                            tone = 'text-red-800' if 'affected' in status_key and 'not' not in status_key else (
+                                'text-emerald-800' if 'fixed' in status_key else 'text-gray-700'
+                            )
+                            with ui.row().classes('w-full items-baseline gap-2 flex-wrap'):
+                                ui.label(f'{lbl} ({count}):').classes(f'text-xs font-semibold {tone}')
+                                if sample:
+                                    ui.label(', '.join(sample) + extra).classes('text-xs text-gray-800 break-words')
+
+                remediations = doc.get('remediations') or []
+                if remediations:
+                    with ui.expansion(f'Remediations ({len(remediations)})', value=True).classes('w-full border border-gray-200 rounded text-sm'):
+                        for remediation in remediations:
+                            text = (remediation.get('category') or 'Remediation').replace('_', ' ').capitalize()
+                            if remediation.get('fixed_version'):
+                                text += f" · fixed in {remediation['fixed_version']}"
+                            url = remediation.get('url')
+                            if url:
+                                ui.link(text, url, new_tab=True).classes('text-sm font-medium text-blue-800 break-all')
+                            else:
+                                ui.label(text).classes('text-sm font-medium text-gray-900')
+                            if remediation.get('details'):
+                                ui.label(remediation['details']).classes('text-xs text-gray-800 whitespace-pre-wrap break-words ml-2 mb-1')
+
+                extra_notes = [
+                    n for n in (doc.get('notes') or [])
+                    if (n.get('text') or '').strip() and ' '.join((n.get('text') or '').split()).casefold() not in shown_text
+                ]
+                if extra_notes:
+                    with ui.expansion(f'Notes ({len(extra_notes)})', value=False).classes('w-full border border-gray-200 rounded text-sm'):
+                        for note in extra_notes:
+                            heading = note.get('title') or (note.get('category') or 'Note').replace('_', ' ').capitalize()
+                            ui.label(heading).classes('text-xs font-bold text-gray-900 mt-1')
+                            ui.label((note.get('text') or '').strip()).classes('text-sm text-gray-800 whitespace-pre-wrap break-words')
+
+                if refs:
+                    with ui.expansion(f'References ({len(refs)})', value=False).classes('w-full border border-gray-200 rounded text-sm'):
+                        for url in refs[:20]:
+                            ui.link(url, url, new_tab=True).classes('text-xs text-blue-800 break-all block py-0.5')
 
 
 @ui.page('/', language='en-US')
 def index():
-    ui.page_title('FleetCVEs — Inbox')
+    ui.page_title('FleetCVEs')
     ui.colors(primary='#285c86')
-    with ui.row().classes('w-full max-w-5xl mx-auto items-center justify-between gap-3 flex-wrap px-2'):
-        ui.html('<h1 class="text-2xl font-bold">Advisory inbox</h1>')
-        with ui.row().classes('items-center gap-2'):
-            with ui.column().classes('items-end gap-0'):
-                ui.label().bind_text_from(globals(), 'sync_state').classes('text-xs text-gray-600')
-                ui.label().bind_text_from(globals(), 'enrich_state').classes('text-xs text-blue-700')
-            ui.button('Sync now', on_click=lambda: asyncio.create_task(sync_and_refresh())).props('flat dense')
-    with ui.tabs().classes('w-full max-w-5xl mx-auto') as tabs:
-        inbox_tab = ui.tab('Inbox')
-        archive_tab = ui.tab('History')
-        coverage_tab = ui.tab('Coverage')
-        products_tab = ui.tab('Products')
-        rules_tab = ui.tab('Rules')
-        sources_tab = ui.tab('Sources')
-    with ui.tab_panels(tabs, value=inbox_tab).classes('w-full max-w-5xl mx-auto'):
-        with ui.tab_panel(coverage_tab):
-            ui.label('Monitored vendors').classes('text-lg font-semibold')
-            ui.label('These vendors focus the default Inbox. Monitoring never dismisses advisories. Vendor aliases map alternate CNA vendor names onto a canonical monitored vendor.').classes('text-sm text-gray-600')
-            with ui.row().classes('items-end gap-2 flex-wrap'):
-                vendor_input = ui.input('NVD vendor').props('placeholder="e.g. cisco"').classes('w-64')
-                def add_vendor():
-                    if change(lambda: store.add_coverage(vendor_input.value or ''), refresh_coverage_views):
-                        vendor_input.value = ''
-                vendor_input.on('keydown.enter', lambda: add_vendor())
-                ui.button('Monitor vendor', on_click=add_vendor)
-                ui.button('Run enrichment', on_click=lambda: asyncio.create_task(enrich_and_refresh())).props('outline dense').tooltip('Learn aliases from analyzed CVEs, backfill CNA products, and refresh alias suggestions')
+    ui.query('body').classes('bg-gray-100 text-gray-900 overflow-x-hidden')
 
-            @ui.refreshable
-            def show_coverage():
-                vendors = store.coverage()
-                all_aliases = store.vendor_aliases()
-                approved_by_vendor: dict[str, list[dict[str, Any]]] = {}
-                suggested_by_vendor: dict[str, list[dict[str, Any]]] = {}
-                for row in all_aliases:
-                    key = row['canonical_vendor'].casefold()
-                    if row['status'] == 'approved':
-                        approved_by_vendor.setdefault(key, []).append(row)
-                    elif row['status'] == 'suggested':
-                        suggested_by_vendor.setdefault(key, []).append(row)
-                if not vendors:
-                    ui.label('No vendors monitored yet. Add one above, or use All advisories in the Inbox.').classes('text-sm text-gray-600')
-                for item in vendors:
-                    vendor = item['vendor']
-                    vkey = vendor.casefold()
-                    active_aliases = approved_by_vendor.get(vkey, [])
-                    suggestions = suggested_by_vendor.get(vkey, [])
-                    with ui.column().classes('w-full border-b py-3 gap-2'):
-                        with ui.row().classes('w-full items-center gap-3'):
-                            ui.label(vendor.replace('_', ' ')).classes('font-medium text-base')
-                            ui.label(f'({vendor})').classes('font-mono text-xs text-gray-500')
-                            ui.space()
-                            ui.button('Remove', on_click=lambda _, v=vendor: change(lambda: store.remove_coverage(v), refresh_coverage_views)).props('flat dense color=negative')
-                        if active_aliases:
-                            with ui.row().classes('w-full items-center gap-1.5 flex-wrap'):
-                                ui.label('Aliases:').classes('text-xs font-medium text-gray-600')
-                                for al in active_aliases[:20]:
-                                    cnt = al.get('cve_count') or 0
-                                    badge_text = f"{al['alias']} ({al['origin']}" + (f', {cnt:,} CNA CVEs)' if cnt else ')')
-                                    with ui.row().classes('items-center gap-0.5 bg-gray-100 rounded px-2 py-0.5'):
-                                        ui.label(badge_text).classes('text-xs text-gray-800')
-                                        ui.button('×', on_click=lambda _, a=al['alias']: change(lambda: store.delete_vendor_alias(a), refresh_coverage_views)).props('flat dense size=xs').tooltip('Remove alias')
-                                if len(active_aliases) > 20:
-                                    ui.label(f'+{len(active_aliases) - 20} more').classes('text-xs text-gray-500')
-                        with ui.row().classes('items-center gap-2 flex-wrap'):
-                            alias_input = ui.input(placeholder=f'Add CNA alias for {vendor}…').props('dense').classes('w-64')
-                            def add_alias(v=vendor, inp=alias_input):
-                                if change(lambda: store.add_vendor_alias(inp.value or '', v), refresh_coverage_views):
-                                    inp.value = ''
-                            alias_input.on('keydown.enter', lambda _, v=vendor, inp=alias_input: add_alias(v, inp))
-                            ui.button('Add alias', on_click=lambda _, v=vendor, inp=alias_input: add_alias(v, inp)).props('outline dense size=sm')
-                        if suggestions:
-                            with ui.column().classes('w-full bg-amber-50 border border-amber-200 rounded p-2 gap-1'):
-                                ui.label(f"Suggested aliases ({len(suggestions)})").classes('text-xs font-semibold text-amber-900')
-                                for sug in suggestions[:10]:
-                                    cnt = sug.get('cve_count') or sug.get('evidence_count') or 0
-                                    conf = int(round((sug.get('confidence') or 0) * 100))
-                                    desc = f"{sug['alias']} → {vendor} · {sug.get('reason') or sug['origin']} ({conf}% · {cnt:,} CNA {'CVE' if cnt == 1 else 'CVEs'})"
-                                    with ui.row().classes('w-full items-center gap-2 flex-wrap'):
-                                        ui.label(desc).classes('text-xs text-amber-950 flex-1')
-                                        ui.button('Approve', on_click=lambda _, a=sug['alias']: change(lambda: store.set_vendor_alias_status(a, 'approved'), refresh_coverage_views)).props('outline dense size=sm color=positive')
-                                        ui.button('Dismiss', on_click=lambda _, a=sug['alias']: change(lambda: store.set_vendor_alias_status(a, 'rejected'), refresh_coverage_views)).props('flat dense size=sm color=negative')
-            show_coverage()
+    drawer_state: dict[str, Any] = {'item': None}
+    fleet_state: dict[str, Any] = {'vendor': None}
+    # Permanent root container so dialogs and notifications never die when refreshables clear.
+    dialog_host = ui.element('div')
 
-        def open_rule_dialog(
-            existing: dict[str, Any] | None = None,
-            initial_vendor: str = '',
-            initial_products: str = '',
-            initial_kind: str = 'exclude',
-        ) -> None:
-            editing = existing is not None
-            default_kind = initial_kind
-            if existing is not None:
-                default_kind = 'older' if existing['kind'] == 'exclude' and existing.get('minimum_version') else existing['kind']
-            with ui.dialog() as dialog, ui.card().classes('w-full max-w-xl'):
-                ui.label('Edit rule' if editing else 'Create triage rule').classes('text-lg font-semibold')
-                rname = ui.input('Friendly name (optional, e.g. BIG-IP)', value=(existing.get('name') or '') if existing else '').classes('w-full')
-                kind = ui.select(
-                    {
-                        'exclude': 'Product not deployed',
-                        'deployed': 'Deployed version(s)',
-                        'baseline': 'Minimum deployed version (single branch)',
-                        'older': 'Older versions not deployed',
-                    },
-                    value=default_kind,
-                    label='Rule type',
-                ).classes('w-full')
-                rvendor = ui.input('NVD vendor', value=existing['vendor'] if existing else initial_vendor).classes('w-full')
-                rproduct = ui.textarea(
-                    'Products or glob patterns (one per line, e.g. nginx* or big-ip_local_traffic_manager)',
-                    value=existing['product'] if existing else initial_products,
-                ).props('rows=4').classes('w-full font-mono text-xs')
-                preview_label = ui.label('').classes('text-xs text-gray-600')
+    def notify(message: str, **kwargs: Any) -> None:
+        with dialog_host:
+            ui.notify(message, **kwargs)
 
-                def update_preview() -> None:
-                    matched = store.preview_rule_products(rvendor.value or '', rproduct.value or '')
-                    if not (rvendor.value or '').strip() or not (rproduct.value or '').strip():
-                        preview_label.text = ''
-                    elif not matched:
-                        preview_label.text = 'Matches 0 known products currently in DB (will still match future CVEs).'
-                    else:
-                        sample = ', '.join(matched[:6]) + (f' +{len(matched) - 6} more' if len(matched) > 6 else '')
-                        preview_label.text = f"Matches {len(matched)} known {'product' if len(matched) == 1 else 'products'}: {sample}"
+    async def run_change(action, on_done=None, success_msg: str | None = None) -> bool:
+        try:
+            await asyncio.to_thread(action)
+        except (ValueError, KeyError) as exc:
+            notify(str(exc), type='negative')
+            return False
+        if on_done:
+            on_done()
+        if success_msg:
+            notify(success_msg)
+        return True
 
-                rvendor.on_value_change(lambda _: update_preview())
-                rproduct.on_value_change(lambda _: update_preview())
-                branch = ui.input('Numeric branch (e.g. 17.6)', value=(existing.get('branch') or '') if existing else '').classes('w-full')
-                minimum = ui.input('Version(s)', value=(existing.get('minimum_version') or '') if existing else '').classes('w-full')
-                hint = ui.label('').classes('text-xs text-gray-600')
-                reason = ui.input('Reason (required for not deployed / older)', value=(existing.get('reason') or '') if existing else '').classes('w-full')
+    # --- Top Navigation Header ---
+    with ui.header(elevated=False).classes('bg-white text-gray-900 border-b border-gray-300 px-4 py-0 h-14 flex items-center'):
+        with ui.row().classes('w-full max-w-5xl mx-auto items-center justify-between gap-4'):
+            with ui.row().classes('items-center gap-6'):
+                ui.label('FleetCVEs').classes('text-lg font-bold tracking-tight text-gray-900')
+                with ui.tabs().props('dense no-caps indicator-color=primary active-color=primary').classes('text-gray-700 font-medium') as tabs:
+                    inbox_tab = ui.tab('Inbox')
+                    history_tab = ui.tab('History')
+                    fleet_tab = ui.tab('Fleet')
+                    sources_tab = ui.tab('Sources')
+            with ui.row().classes('items-center gap-2'):
+                status_chip = ui.label().classes('text-xs font-medium text-gray-700 bg-gray-100 border border-gray-300 px-2.5 py-1 rounded cursor-default max-w-56 overflow-hidden')
+                status_tip = ui.tooltip('')
 
-                def sync_visibility(selected_kind: str) -> None:
-                    branch.set_visibility(selected_kind == 'baseline')
-                    minimum.set_visibility(selected_kind in ('deployed', 'baseline', 'older'))
-                    if selected_kind == 'deployed':
-                        minimum.props('label="Deployed version(s) (comma-separated, e.g. 17.1.3.1)"')
-                        hint.text = 'Auto-files any numeric affected range that does not contain any of your declared deployed versions.'
-                    elif selected_kind == 'baseline':
-                        minimum.props('label="Minimum deployed version (e.g. 17.6.6)"')
-                        hint.text = 'Covers only affected ranges strictly below this version on the specified branch.'
-                    elif selected_kind == 'older':
-                        minimum.props('label="Version cutoff (e.g. 17.1.3)"')
-                        hint.text = 'Excludes every numeric version strictly below the cutoff across all branches.'
-                    else:
-                        hint.text = 'Excludes matching products regardless of version.'
+                def _refresh_header_status() -> None:
+                    status_chip.text = _header_status_text()
+                    status_tip.text = _header_status_tooltip()
 
-                kind.on_value_change(lambda e: sync_visibility(e.value))
-                sync_visibility(default_kind)
-                update_preview()
+                _refresh_header_status()
+                ui.timer(2, _refresh_header_status)
+                ui.button('Sync now', icon='sync', on_click=lambda: asyncio.create_task(sync_and_refresh())).props('unelevated dense no-caps size=sm color=primary')
 
-                def save() -> None:
-                    selected_kind = kind.value
-                    b_val = (branch.value or '') if selected_kind == 'baseline' else ''
-                    m_val = (minimum.value or '') if selected_kind in ('deployed', 'baseline', 'older') else ''
+    # --- Slide-Over Right Detail Drawer ---
+    with ui.right_drawer(value=False, fixed=True, elevated=True).props('width=600 overlay bordered').classes('bg-white p-0') as detail_drawer:
+        detail_container = ui.column().classes('w-full h-full gap-0')
+
+    # --- Shared Dialogs ---
+    def open_rule_dialog(
+        existing: dict[str, Any] | None = None,
+        initial_vendor: str = '',
+        initial_products: str = '',
+        initial_kind: str = 'exclude',
+    ) -> None:
+        editing = existing is not None
+        default_kind = initial_kind
+        if existing is not None:
+            default_kind = 'older' if existing['kind'] == 'exclude' and existing.get('minimum_version') else existing['kind']
+        with dialog_host, ui.dialog() as dialog, ui.card().classes('w-full max-w-xl'):
+            ui.label('Edit rule' if editing else 'Create triage rule').classes('text-lg font-semibold text-gray-900')
+            rname = ui.input('Friendly name (optional, e.g. BIG-IP)', value=(existing.get('name') or '') if existing else '').props('dense outlined').classes('w-full')
+            kind = ui.select(
+                {
+                    'exclude': 'Product not deployed',
+                    'deployed': 'Deployed version(s)',
+                    'baseline': 'Minimum deployed version (single branch)',
+                    'older': 'Older versions not deployed',
+                },
+                value=default_kind,
+                label='Rule type',
+            ).props('dense outlined').classes('w-full')
+            rvendor = ui.input('Vendor', value=existing['vendor'] if existing else initial_vendor).props('dense outlined').classes('w-full')
+            rproduct = ui.textarea(
+                'Products or glob patterns (one per line, e.g. nginx* or big-ip_local_traffic_manager)',
+                value=existing['product'] if existing else initial_products,
+            ).props('rows=4 dense outlined').classes('w-full font-mono text-xs')
+            preview_label = ui.label('').classes('text-xs text-gray-700')
+
+            def update_preview() -> None:
+                matched = store.preview_rule_products(rvendor.value or '', rproduct.value or '')
+                if not (rvendor.value or '').strip() or not (rproduct.value or '').strip():
+                    preview_label.text = ''
+                elif not matched:
+                    preview_label.text = 'Matches 0 known products currently in DB (will still match future CVEs).'
+                else:
+                    sample = ', '.join(matched[:6]) + (f' +{len(matched) - 6} more' if len(matched) > 6 else '')
+                    preview_label.text = f"Matches {len(matched)} known {'product' if len(matched) == 1 else 'products'}: {sample}"
+
+            rvendor.on_value_change(lambda _: update_preview())
+            rproduct.on_value_change(lambda _: update_preview())
+            branch = ui.input('Numeric branch (e.g. 17.6)', value=(existing.get('branch') or '') if existing else '').props('dense outlined').classes('w-full')
+            minimum = ui.input('Version(s)', value=(existing.get('minimum_version') or '') if existing else '').props('dense outlined').classes('w-full')
+            hint = ui.label('').classes('text-xs text-gray-700')
+            reason = ui.input('Reason (required for not deployed / older)', value=(existing.get('reason') or '') if existing else '').props('dense outlined').classes('w-full')
+
+            def sync_visibility(selected_kind: str) -> None:
+                branch.set_visibility(selected_kind == 'baseline')
+                minimum.set_visibility(selected_kind in ('deployed', 'baseline', 'older'))
+                if selected_kind == 'deployed':
+                    minimum.props('label="Deployed version(s) (comma-separated, e.g. 17.1.3.1)"')
+                    hint.text = 'Auto-files any numeric affected range that does not contain any of your declared deployed versions.'
+                elif selected_kind == 'baseline':
+                    minimum.props('label="Minimum deployed version (e.g. 17.6.6)"')
+                    hint.text = 'Covers only affected ranges strictly below this version on the specified branch.'
+                elif selected_kind == 'older':
+                    minimum.props('label="Version cutoff (e.g. 17.1.3)"')
+                    hint.text = 'Excludes every numeric version strictly below the cutoff across all branches.'
+                else:
+                    hint.text = 'Excludes matching products regardless of version.'
+
+            kind.on_value_change(lambda e: sync_visibility(e.value))
+            sync_visibility(default_kind)
+            update_preview()
+
+            async def save() -> None:
+                selected_kind = kind.value
+                b_val = (branch.value or '') if selected_kind == 'baseline' else ''
+                m_val = (minimum.value or '') if selected_kind in ('deployed', 'baseline', 'older') else ''
+                v_val, p_val, reas_val, n_val = rvendor.value or '', rproduct.value or '', reason.value or '', rname.value or ''
+                save_btn.disable()
+                try:
                     if existing is not None:
-                        ok = change(
+                        ok = await run_change(
                             lambda: store.update_rule(
-                                existing['id'], selected_kind, rvendor.value or '', rproduct.value or '',
-                                b_val, m_val, reason.value or '', rname.value or '',
+                                existing['id'], selected_kind, v_val, p_val, b_val, m_val, reas_val, n_val,
                             ),
-                            refresh_rule_views,
+                            refresh_all_views,
+                            'Rule updated',
                         )
                     else:
-                        ok = change(
+                        ok = await run_change(
                             lambda: store.add_rule(
-                                selected_kind, rvendor.value or '', rproduct.value or '',
-                                b_val, m_val, reason.value or '', rname.value or '',
+                                selected_kind, v_val, p_val, b_val, m_val, reas_val, n_val,
                             ),
-                            refresh_rule_views,
+                            refresh_all_views,
+                            'Rule saved',
                         )
                     if ok:
                         dialog.close()
-                        ui.notify('Rule updated' if editing else 'Rule saved')
+                finally:
+                    save_btn.enable()
 
-                with ui.row():
-                    ui.button('Save changes' if editing else 'Create rule', on_click=save)
-                    ui.button('Cancel', on_click=dialog.close).props('flat')
-            dialog.open()
+            with ui.row().classes('w-full justify-end gap-2 mt-2'):
+                ui.button('Cancel', on_click=dialog.close).props('outline no-caps color=grey-8')
+                save_btn = ui.button('Save changes' if editing else 'Create rule', on_click=save).props('unelevated no-caps color=primary')
+        dialog.open()
 
-        with ui.tab_panel(products_tab):
-            ui.label('Vendor product catalog').classes('text-lg font-semibold')
-            ui.label('Known CPE products seen in the database for a vendor. Select products to bulk-assign them to an existing rule or create a new grouped rule.').classes('text-sm text-gray-600')
-            selected_products: set[str] = set()
-            def reload_products() -> None:
-                selected_products.clear()
-                show_products.refresh()
+    def open_product_rule_dialog(cve_id: str) -> None:
+        all_pairs = store.advisory_products(cve_id)
+        all_rules = store.rules_list(include_stats=False)
+        pairs = available_rule_products(all_pairs, all_rules)
+        if not pairs:
+            notify('All mapped products for this advisory are already marked as not deployed.', type='info')
+            return
+        active_rules = [rule for rule in all_rules if rule.get('enabled')]
+        monitored_set = {v['vendor'].casefold() for v in store.coverage()}
+        uncovered = store.uncovered_by_cve([cve_id], active_rules, monitored_set).get(cve_id) or []
+        matched_rules, unruled = inbox_reason_parts(uncovered, active_rules)
+        unruled_keys = {label.casefold() for label in unruled}
+        matched_map = {label.casefold(): hits for label, hits in matched_rules}
 
-            with ui.row().classes('items-end gap-2 flex-wrap'):
-                prod_vendor = ui.input('Vendor', value=(store.coverage()[0]['vendor'] if store.coverage() else '')).props('placeholder="e.g. f5"').classes('w-44')
-                prod_search = ui.input('Filter products').props('clearable').classes('w-56')
-                prod_status = ui.select({'all': 'All products', 'unclassified': 'Unclassified only', 'covered': 'Covered by rules'}, value='all', label='Status').classes('w-44')
-                ui.button('Load', on_click=reload_products).props('outline dense')
+        def _pair_rank(p: dict[str, Any]) -> tuple[int, str, str]:
+            key = f"{p['vendor']}/{p['product']}".casefold()
+            if key in unruled_keys:
+                rank = 0
+            elif key in matched_map:
+                rank = 1
+            else:
+                rank = 2
+            return (rank, p['vendor'].casefold(), p['product'].casefold())
 
-            @ui.refreshable
-            def show_products():
-                vname = (prod_vendor.value or '').strip()
-                if not vname:
-                    ui.label('Enter a vendor above (or add one in Coverage) to browse its known products.').classes('text-sm text-gray-600')
+        pairs = sorted(pairs, key=_pair_rank)
+        hidden = len(all_pairs) - len(pairs)
+
+        def _pair_option_label(p: dict[str, Any]) -> str:
+            base = f"{p['vendor']} / {p['product']}"
+            key = f"{p['vendor']}/{p['product']}".casefold()
+            if key in unruled_keys:
+                return f'{base} (no rule yet)'
+            if key in matched_map:
+                names = ', '.join((r.get('name') or '').strip() or f"#{r['id']}" for r in matched_map[key])
+                return f'{base} (in {names})'
+            return base
+
+        with dialog_host, ui.dialog() as dialog, ui.card().classes('w-full max-w-lg'):
+            ui.label('Rule for product').classes('text-lg font-semibold text-gray-900')
+            ui.label(f'From {cve_id} · Applies to all matching existing and future advisories.').classes('text-sm text-gray-700')
+            if hidden:
+                ui.label(f"{hidden} already-excluded {'product' if hidden == 1 else 'products'} hidden.").classes('text-xs text-gray-600')
+            pair = ui.select({i: _pair_option_label(p) for i, p in enumerate(pairs)}, value=0, label='Product').props('dense outlined').classes('w-full')
+
+            existing_container = ui.column().classes('w-full gap-1.5 bg-gray-50 border border-gray-300 rounded p-3')
+
+            def refresh_existing_rules() -> None:
+                existing_container.clear()
+                if pair.value is None or not (0 <= pair.value < len(pairs)):
+                    existing_container.set_visibility(False)
                     return
-                all_items = store.vendor_products(vname)
-                prod_aliases = store.product_aliases(vname)
-                approved_pa = [pa for pa in prod_aliases if pa['status'] == 'approved']
-                suggested_pa = [pa for pa in prod_aliases if pa['status'] == 'suggested']
-                with ui.expansion(
-                    f"Product aliases ({len(approved_pa)} active" + (f", {len(suggested_pa)} suggested)" if suggested_pa else ')'),
-                    value=bool(suggested_pa),
-                ).classes('w-full border rounded my-2 text-sm'):
-                    ui.label('Map alternate CNA or CSAF product names onto a canonical product so existing rules apply automatically.').classes('text-xs text-gray-600')
-                    with ui.row().classes('items-center gap-2 flex-wrap mt-1'):
-                        pa_alias_in = ui.input(placeholder='Alias product (e.g. big-ip_cnf)').props('dense').classes('w-60')
-                        pa_canon_in = ui.input(placeholder='Canonical product (e.g. big-ip_next)').props('dense').classes('w-60')
-                        def add_pa(v=vname, a_in=pa_alias_in, c_in=pa_canon_in):
-                            if change(lambda: store.add_product_alias(v, a_in.value or '', c_in.value or ''), refresh_rule_views):
-                                a_in.value = ''
-                                c_in.value = ''
-                        pa_canon_in.on('keydown.enter', lambda _, v=vname, a_in=pa_alias_in, c_in=pa_canon_in: add_pa(v, a_in, c_in))
-                        ui.button('Add alias', on_click=lambda _, v=vname, a_in=pa_alias_in, c_in=pa_canon_in: add_pa(v, a_in, c_in)).props('outline dense size=sm')
-                    if suggested_pa:
-                        with ui.column().classes('w-full bg-amber-50 border border-amber-200 rounded p-2 gap-1 mt-2'):
-                            ui.label(f"Suggested product aliases ({len(suggested_pa)})").classes('text-xs font-semibold text-amber-900')
-                            for sug in suggested_pa[:15]:
-                                conf = int(round((sug.get('confidence') or 0) * 100))
-                                desc = f"{sug['alias_product']} → {sug['canonical_product']} · {sug.get('reason') or sug['origin']} ({conf}%)"
-                                with ui.row().classes('w-full items-center gap-2 flex-wrap'):
-                                    ui.label(desc).classes('font-mono text-xs text-amber-950 flex-1')
-                                    ui.button('Approve', on_click=lambda _, v=vname, ap=sug['alias_product']: change(lambda: store.set_product_alias_status(v, ap, 'approved'), refresh_rule_views)).props('outline dense size=sm color=positive')
-                                    ui.button('Dismiss', on_click=lambda _, v=vname, ap=sug['alias_product']: change(lambda: store.set_product_alias_status(v, ap, 'rejected'), refresh_rule_views)).props('flat dense size=sm color=negative')
-                    if approved_pa:
-                        with ui.row().classes('w-full items-center gap-1.5 flex-wrap mt-2'):
-                            for pa in approved_pa[:40]:
-                                with ui.row().classes('items-center gap-0.5 bg-gray-100 rounded px-2 py-0.5'):
-                                    ui.label(f"{pa['alias_product']} → {pa['canonical_product']} ({pa['origin']})").classes('font-mono text-xs text-gray-800')
-                                    ui.button('×', on_click=lambda _, v=vname, ap=pa['alias_product']: change(lambda: store.delete_product_alias(v, ap), refresh_rule_views)).props('flat dense size=xs').tooltip('Remove product alias')
-                            if len(approved_pa) > 40:
-                                ui.label(f'+{len(approved_pa) - 40} more').classes('text-xs text-gray-500')
-                needle = (prod_search.value or '').strip().casefold()
-                filtered = [
-                    item for item in all_items
-                    if (not needle or needle in item['product'].casefold())
-                    and (
-                        prod_status.value == 'all'
-                        or (prod_status.value == 'unclassified' and not item['matching_rules'])
-                        or (prod_status.value == 'covered' and bool(item['matching_rules']))
-                    )
-                ]
-                vendor_rules = [r for r in store.rules_list(include_stats=False) if r['vendor'].casefold() == vname.casefold()]
-                def select_visible() -> None:
-                    selected_products.update(i['product'] for i in filtered)
-                    show_products.refresh()
+                sel = pairs[pair.value]
+                vendor_rules = [r for r in all_rules if r['vendor'].casefold() == sel['vendor'].casefold()]
+                if not vendor_rules:
+                    existing_container.set_visibility(False)
+                    return
+                existing_container.set_visibility(True)
+                with existing_container:
+                    ui.label(f"Add {sel['product']} to an existing {sel['vendor']} rule").classes('text-xs font-semibold text-gray-800')
+                    with ui.row().classes('w-full items-center gap-2'):
+                        target_select = ui.select(
+                            {r['id']: f"#{r['id']} · {rule_short_label(r)}" for r in vendor_rules},
+                            value=vendor_rules[0]['id'],
+                        ).props('dense outlined bg-color=white').classes('flex-1')
 
-                with ui.row().classes('w-full items-center gap-2 flex-wrap py-2 border-b'):
-                    ui.label(f"{len(filtered)} of {len(all_items)} products · {len(selected_products)} selected").classes('text-sm font-medium')
-                    ui.button('Select visible', on_click=select_visible).props('flat dense')
-                    ui.button('Clear', on_click=reload_products).props('flat dense')
-                    ui.space()
-                    if vendor_rules:
-                        target_rule = ui.select({r['id']: f"#{r['id']} · {rule_short_label(r)}" for r in vendor_rules}, value=vendor_rules[0]['id'], label='Existing rule').classes('w-72')
-
-                        def add_selected_to_rule() -> None:
-                            if not selected_products or target_rule.value is None:
-                                ui.notify('Select at least one product first.', type='warning')
+                        async def attach_to_existing() -> None:
+                            if target_select.value is None:
                                 return
-                            if change(lambda: store.add_products_to_rule(target_rule.value, sorted(selected_products)), refresh_rule_views):
-                                count = len(selected_products)
-                                selected_products.clear()
-                                show_products.refresh()
-                                ui.notify(f"Added {count} {'product' if count == 1 else 'products'} to rule #{target_rule.value}")
-
-                        ui.button('Add selected to rule', on_click=add_selected_to_rule).props('outline dense')
-                    ui.button(
-                        'New rule from selected',
-                        on_click=lambda: open_rule_dialog(initial_vendor=vname, initial_products='\n'.join(sorted(selected_products))) if selected_products else ui.notify('Select at least one product first.', type='warning'),
-                    ).props('dense')
-                if not filtered:
-                    ui.label('No matching products found for this vendor.').classes('text-sm text-gray-600')
-                    return
-                for item in filtered[:250]:
-                    prod_name = item['product']
-                    with ui.row().classes('w-full items-center gap-3 border-b py-1 flex-wrap'):
-                        def toggle_prod(e, p=prod_name):
-                            if e.value:
-                                selected_products.add(p)
-                            else:
-                                selected_products.discard(p)
-                        ui.checkbox(value=prod_name in selected_products, on_change=toggle_prod).props('dense')
-                        ui.label(prod_name).classes('font-mono text-xs flex-1 min-w-52')
-                        ui.label(f"{item['cve_count']:,} CVEs · {item['inbox_count']:,} inbox").classes('text-xs text-gray-600')
-                        if item['matching_rules']:
-                            for mr in item['matching_rules'][:3]:
-                                ui.badge(rule_short_label(mr), color='primary' if mr['enabled'] else 'grey').props('outline')
-                        else:
-                            ui.badge('Unclassified', color='orange').props('outline')
-                if len(filtered) > 250:
-                    ui.label(f'Showing first 250 of {len(filtered)} matching products; refine the filter above to see more.').classes('text-xs text-gray-500')
-
-            prod_vendor.on('keydown.enter', reload_products)
-            prod_search.on('keydown.enter', lambda: show_products.refresh())
-            prod_status.on_value_change(lambda _: show_products.refresh())
-            show_products()
-
-        with ui.tab_panel(rules_tab):
-            with ui.row().classes('w-full items-center justify-between gap-2 flex-wrap'):
-                with ui.column().classes('gap-0'):
-                    ui.label('Triage rules').classes('text-lg font-semibold')
-                    ui.label('Rules support multiple products, glob patterns (e.g. nginx*), in-place editing, and Deployed version(s) matching. Unknown products always stay in the Inbox.').classes('text-sm text-gray-600')
-                ui.button('Add rule', on_click=lambda: open_rule_dialog()).props('dense')
-
-            def confirm_delete(rule):
-                with ui.dialog() as dialog, ui.card():
-                    ui.label(f"Delete rule #{rule['id']} ({rule_short_label(rule)})?").classes('font-semibold')
-                    ui.label('Its automatically filed advisories will be re-evaluated.').classes('text-sm')
-                    with ui.row():
-                        ui.button('Delete rule', on_click=lambda: (change(lambda: store.delete_rule(rule['id']), refresh_rule_views), dialog.close())).props('color=negative')
-                        ui.button('Cancel', on_click=dialog.close).props('flat')
-                dialog.open()
-
-            @ui.refreshable
-            def show_rules():
-                rules = store.rules_list()
-                active = sum(bool(rule['enabled']) for rule in rules)
-                filed = store.advisory_count(state='auto_archived')
-                ui.label(f"{active} active {'rule' if active == 1 else 'rules'} · {filed:,} {'advisory' if filed == 1 else 'advisories'} auto-filed").classes('text-sm text-gray-600')
-                if not rules:
-                    ui.label('No rules yet. Create one from an advisory, the Products tab, or Add rule above.').classes('text-sm text-gray-600')
-                for rule in rules:
-                    patterns = rule.get('patterns') or rules_engine.product_patterns(rule['product'])
-                    pattern_preview = ', '.join(patterns[:5]) + (f' +{len(patterns) - 5} more' if len(patterns) > 5 else '')
-                    matched_prods = rule.get('matched_product_count', len(patterns))
-                    with ui.row().classes('w-full items-center gap-3 border-b py-3 flex-wrap'):
-                        with ui.column().classes('flex-1 min-w-52 gap-1'):
-                            ui.label(f"#{rule['id']} · {rule_summary(rule)}").classes('font-medium')
-                            if len(patterns) > 1 or any('*' in p or '?' in p for p in patterns):
-                                ui.label(f"Patterns: {pattern_preview} ({matched_prods} known {'product' if matched_prods == 1 else 'products'})").classes('font-mono text-xs text-gray-500 break-all')
-                            count = rule['archived_count']
-                            ui.label(f"{count} {'advisory' if count == 1 else 'advisories'} currently auto-filed · {rule['product_count']:,} mention matching products").classes('text-xs text-gray-600')
-                        ui.button('Edit', on_click=lambda _, r=rule: open_rule_dialog(existing=r)).props('flat dense')
-                        ui.checkbox('Enabled', value=bool(rule['enabled']), on_change=lambda e, rid=rule['id']: change(lambda: store.set_rule_enabled(rid, e.value), refresh_rule_views))
-                        ui.button('Delete', on_click=lambda _, r=rule: confirm_delete(r)).props('flat dense color=negative')
-            show_rules()
-
-        with ui.tab_panel(sources_tab):
-            ui.label('CSAF providers').classes('text-lg font-semibold')
-            ui.label('Additional advisory sources synced alongside NVD. Each provider is polled incrementally; advisories merge with NVD by CVE, and a failing provider never blocks the others or NVD.').classes('text-sm text-gray-600')
-            with ui.row().classes('items-end gap-2 flex-wrap'):
-                url_input = ui.input('Provider base URL').props('placeholder="https://security.access.redhat.com/data/csaf/v2/advisories/"').classes('w-96')
-                name_input = ui.input('Name (optional)').classes('w-40')
-                interval_input = ui.input('Poll interval (seconds)').props('placeholder="21600"').classes('w-44')
-
-                def add_provider():
-                    interval = (interval_input.value or '').strip()
-                    if change(lambda: store.add_csaf_provider(url_input.value or '', name_input.value or '', int(interval) if interval else 21600), show_providers.refresh):
-                        url_input.value = ''
-                        name_input.value = ''
-                        interval_input.value = ''
-
-                url_input.on('keydown.enter', lambda: add_provider())
-                ui.button('Add provider', on_click=add_provider)
-
-            @ui.refreshable
-            def show_providers():
-                providers = store.csaf_providers()
-                if not providers:
-                    ui.label('No CSAF providers configured yet. Add one above to start ingesting vendor advisories.').classes('text-sm text-gray-600')
-                for provider in providers:
-                    every = provider['poll_interval']
-                    every_text = f'{every // 3600} h' if every >= 3600 and every % 3600 == 0 else f'{every // 60} min'
-                    with ui.row().classes('w-full items-center gap-3 border-b py-2 flex-wrap'):
-                        with ui.column().classes('flex-1 min-w-52 gap-1'):
-                            ui.label(provider['name']).classes('font-medium')
-                            ui.label(provider['base_url']).classes('text-xs text-gray-600 break-all')
-                            count = provider['document_count']
-                            status = f"{count} document{'s' if count != 1 else ''} · every {every_text}"
-                            status += f" · last sync {readable_date(provider['last_sync_at'])}" if provider['last_sync_at'] else ' · not synced yet'
-                            ui.label(status).classes('text-xs text-gray-500')
-                            if provider['last_error']:
-                                ui.label(provider['last_error']).classes('text-xs text-red-600')
-                        ui.checkbox('Enabled', value=bool(provider['enabled']), on_change=lambda e, pid=provider['id']: change(lambda: store.set_csaf_provider_enabled(pid, e.value), show_providers.refresh))
-                        ui.button('Remove', on_click=lambda _, p=provider: change(lambda: store.remove_csaf_provider(p['id']), show_providers.refresh)).props('flat dense color=negative')
-            show_providers()
-
-        def advisory_panel(state_filter):
-            page = {'offset': 0}
-            with ui.row().classes('items-end gap-3 flex-wrap'):
-                scope = ui.select({'covered': 'Monitored vendors', 'unmapped': 'No product mapping', 'all': 'All advisories'}, value='covered', label='Scope').classes('w-52')
-                search = ui.input('Search CVE or description').props('clearable').classes('w-64')
-                severity = ui.select(['', 'CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'NONE'], value='', label='Severity').classes('w-36')
-                ui.button('Search', on_click=lambda: apply_filters()).props('outline dense')
-                ui.button('Clear', on_click=lambda: clear_filters()).props('flat dense')
-            with ui.expansion('More filters').classes('w-full text-sm'):
-                with ui.row().classes('items-end gap-2 flex-wrap'):
-                    vendor = ui.input('NVD vendor').props('clearable').classes('w-44')
-                    product = ui.input('NVD product').props('clearable').classes('w-44')
-                    source = ui.select({'': 'All sources', 'nvd': 'NVD', 'csaf': 'CSAF'}, value='', label='Source').classes('w-40')
-                    ui.button('Apply', on_click=lambda: apply_filters()).props('outline dense')
-
-            def apply_filters():
-                page['offset'] = 0
-                show_items.refresh()
-
-            def clear_filters():
-                search.value = ''
-                vendor.value = ''
-                product.value = ''
-                severity.value = ''
-                source.value = ''
-                apply_filters()
-            def edit_notes(item):
-                with ui.dialog() as dialog, ui.card().classes('w-full max-w-lg'):
-                    ui.label(f"Notes · {item['id']}").classes('font-semibold')
-                    notes = ui.textarea('Your notes', value=item.get('notes') or '').classes('w-full')
-                    def save():
-                        try:
-                            store.set_notes(item['id'], notes.value or '')
-                        except ValueError as exc:
-                            ui.notify(str(exc), type='negative')
-                            return
-                        dialog.close()
-                        show_items.refresh()
-                        ui.notify('Notes saved')
-                    with ui.row():
-                        ui.button('Save notes', on_click=save)
-                        ui.button('Cancel', on_click=dialog.close).props('flat')
-                dialog.open()
-
-            def product_rule(cve_id):
-                all_pairs = store.advisory_products(cve_id)
-                all_rules = store.rules_list(include_stats=False)
-                pairs = available_rule_products(all_pairs, all_rules)
-                if not pairs:
-                    ui.notify('All mapped products for this advisory are already marked as not deployed.', type='info')
-                    return
-                active_rules = [rule for rule in all_rules if rule.get('enabled')]
-                uncovered = store.uncovered_by_cve([cve_id], active_rules).get(cve_id) or []
-                uncovered_keys = {label.casefold() for label in uncovered}
-                if uncovered_keys:
-                    pairs = sorted(pairs, key=lambda p: (f"{p['vendor']}/{p['product']}".casefold() not in uncovered_keys, p['vendor'].casefold(), p['product'].casefold()))
-                hidden = len(all_pairs) - len(pairs)
-                with ui.dialog() as dialog, ui.card().classes('w-full max-w-lg'):
-                    ui.label('Add product to rule or create new rule').classes('text-lg font-semibold')
-                    ui.label(f'From {cve_id} · Applies to all existing and future matching advisories.').classes('text-sm text-gray-600')
-                    if hidden:
-                        ui.label(f"{hidden} {'product' if hidden == 1 else 'products'} already marked as not deployed hidden.").classes('text-xs text-gray-500')
-                    pair = ui.select({i: f"{p['vendor']} / {p['product']}" for i, p in enumerate(pairs)}, value=0, label='Product').classes('w-full')
-
-                    existing_container = ui.column().classes('w-full gap-1 border rounded p-2')
-
-                    def refresh_existing_rules() -> None:
-                        existing_container.clear()
-                        if pair.value is None or not (0 <= pair.value < len(pairs)):
-                            existing_container.set_visibility(False)
-                            return
-                        sel = pairs[pair.value]
-                        vendor_rules = [r for r in all_rules if r['vendor'].casefold() == sel['vendor'].casefold()]
-                        if not vendor_rules:
-                            existing_container.set_visibility(False)
-                            return
-                        existing_container.set_visibility(True)
-                        with existing_container:
-                            ui.label(f"Add {sel['product']} to an existing {sel['vendor']} rule").classes('text-xs font-semibold text-gray-700')
-                            with ui.row().classes('w-full items-center gap-2'):
-                                target_select = ui.select(
-                                    {r['id']: f"#{r['id']} · {rule_short_label(r)}" for r in vendor_rules},
-                                    value=vendor_rules[0]['id'],
-                                ).classes('flex-1')
-
-                                def attach_to_existing() -> None:
-                                    if target_select.value is None:
-                                        return
-                                    if change(lambda: store.add_products_to_rule(target_select.value, [sel['product']]), refresh_rule_views):
-                                        dialog.close()
-                                        ui.notify(f"Added {sel['vendor']}/{sel['product']} to rule #{target_select.value}")
-
-                                ui.button('Add to rule', on_click=attach_to_existing).props('outline dense')
-
-                    pair.on_value_change(lambda _: refresh_existing_rules())
-                    refresh_existing_rules()
-
-                    ui.label('Or create a new rule').classes('text-xs font-semibold text-gray-700 mt-1')
-                    rule_name = ui.input('Friendly name (optional, e.g. BIG-IP)').classes('w-full')
-                    rule_kind = ui.select(
-                        {
-                            'exclude': 'Product not deployed',
-                            'deployed': 'Deployed version(s)',
-                            'baseline': 'Minimum deployed version (branch)',
-                            'older': 'Older versions not deployed',
-                        },
-                        value='exclude',
-                        label='Rule type',
-                    ).classes('w-full')
-                    rule_branch = ui.input('Numeric branch (e.g. 17.6)').classes('w-full')
-                    rule_minimum = ui.input('Version(s) (e.g. 17.1.3.1)').classes('w-full')
-                    rule_branch.set_visibility(False)
-                    rule_minimum.set_visibility(False)
-                    explanation = ui.label('').classes('text-xs text-gray-600')
-
-                    def sync_kind(val: str) -> None:
-                        rule_branch.set_visibility(val == 'baseline')
-                        rule_minimum.set_visibility(val in ('deployed', 'baseline', 'older'))
-                        if val == 'deployed':
-                            explanation.text = 'Auto-files any numeric range that does not contain any of your deployed version(s).'
-                        elif val == 'baseline':
-                            explanation.text = 'No deployed systems in this branch are older than this version.'
-                        elif val == 'older':
-                            explanation.text = 'Excludes every numeric version below the cutoff across branches.'
-                        else:
-                            explanation.text = ''
-
-                    rule_kind.on_value_change(lambda e: sync_kind(e.value))
-                    rule_reason = ui.input('Reason (required for not deployed / older)').props('placeholder="Product not deployed"').classes('w-full')
-                    def save_rule():
-                        if not pairs or pair.value is None or not (0 <= pair.value < len(pairs)):
-                            ui.notify('No product mapping available for this advisory.', type='negative')
-                            return
-                        selected = pairs[pair.value]
-                        try:
-                            ident = store.add_rule(rule_kind.value, selected['vendor'], [selected['product']],
-                                                   (rule_branch.value or '') if rule_kind.value == 'baseline' else '',
-                                                   (rule_minimum.value or '') if rule_kind.value in ('deployed', 'baseline', 'older') else '',
-                                                   rule_reason.value or '', rule_name.value or '')
-                        except ValueError as exc:
-                            ui.notify(str(exc), type='negative')
-                            return
-                        dialog.close()
-                        refresh_rule_views()
-                        count = next((rule['archived_count'] for rule in store.rules_list() if rule['id'] == ident), None)
-                        if count is None:
-                            ui.notify('Rule saved')
-                        else:
-                            ui.notify(f"Rule saved · {count} {'advisory' if count == 1 else 'advisories'} currently auto-filed")
-                    with ui.row():
-                        ui.button('Create rule', on_click=save_rule)
-                        ui.button('Cancel', on_click=dialog.close).props('flat')
-                dialog.open()
-            @ui.refreshable
-            def show_items():
-                query = dict(search=search.value or '', vendor=vendor.value or '', product=product.value or '', severity=severity.value or '', source=source.value or '', state=state_filter, scope=scope.value, limit=50, offset=page['offset'])
-                total = store.advisory_count(**{k: query[k] for k in ('search', 'vendor', 'product', 'severity', 'state', 'scope', 'source')})
-                items = store.advisories(**query)
-                all_rules = store.rules_list(include_stats=False) if items else []
-                rules = {rule['id']: rule for rule in all_rules}
-                monitored = store.coverage()
-                monitored_set = {v['vendor'].casefold() for v in monitored}
-                active_rules = [rule for rule in all_rules if rule.get('enabled')]
-                inbox_ids = [
-                    item['id'] for item in items
-                    if state_filter == 'inbox' and item.get('products') and not item.get('rule_ids') and item.get('disposition') != 'verified'
-                ]
-                uncovered_map = store.uncovered_by_cve(inbox_ids, active_rules, monitored_set) if inbox_ids else {}
-                csaf_ids = [item['id'] for item in items if 'csaf' in (item.get('sources') or '')]
-                impact_map = store.csaf_impacts_by_cve(csaf_ids) if csaf_ids else {}
-                with ui.row().classes('w-full items-center gap-2 flex-wrap'):
-                    ui.label(f"{total:,} {'advisory' if total == 1 else 'advisories'}").classes('font-medium')
-                    if scope.value == 'covered' and monitored:
-                        ui.label('Monitored: ' + ', '.join(v['vendor'] for v in monitored)).classes('text-xs text-gray-600')
-                    ui.space()
-                    ui.button('Refresh', on_click=show_items.refresh).props('flat dense')
-                    csv_query = urlencode({k: v for k, v in query.items() if k not in ('limit', 'offset')})
-                    ui.button('Export CSV', on_click=lambda: ui.download('/api/export?' + csv_query)).props('flat dense')
-                    prev = ui.button('Previous', on_click=lambda: move(-50)).props('flat dense')
-                    prev.set_visibility(page['offset'] > 0)
-                    next_page = ui.button('Next', on_click=lambda: move(50)).props('flat dense')
-                    next_page.set_visibility(page['offset'] + 50 < total)
-                if scope.value == 'covered' and not monitored:
-                    ui.label('No monitored vendors yet. Add one to focus this inbox, or choose All advisories above.').classes('text-sm text-gray-600')
-                    ui.button('Set monitored vendors', on_click=lambda: tabs.set_value(coverage_tab)).props('outline dense')
-                elif not items:
-                    ui.label('No matching advisories.').classes('text-sm text-gray-600')
-                for item in items:
-                    sources = item.get('sources') or 'nvd'
-                    with ui.column().classes('w-full border-b py-3 gap-1'):
-                        with ui.row().classes('items-center gap-2 flex-wrap'):
-                            csaf_url = item.get('csaf_url') or ''
-                            if 'nvd' in sources:
-                                ui.link(item['id'], f"https://nvd.nist.gov/vuln/detail/{quote(item['id'], safe='')}", new_tab=True).classes('font-semibold text-base')
-                            elif csaf_url.startswith(('https://', 'http://')):
-                                ui.link(item['id'], csaf_url, new_tab=True).classes('font-semibold text-base')
-                            else:
-                                ui.label(item['id']).classes('font-semibold text-base')
-                            ui.badge(item.get('severity') or 'UNRATED')
-                            if sources == 'nvd,csaf':
-                                ui.badge('NVD + CSAF', color='blue')
-                            elif sources == 'csaf':
-                                ui.badge('CSAF', color='deep-orange')
-                            if item.get('disposition'):
-                                ui.badge({'not_applicable': 'N/A', 'verified': 'VERIFIED', 'resolved': 'RESOLVED', 'completed': 'COMPLETED'}.get(item['disposition'], item['disposition'].upper()), color='grey')
-                            if item.get('changed_since_review'):
-                                ui.badge('Changed since review', color='orange')
-                        ui.label(product_summary(item.get('products'))).classes('text-sm font-medium')
-                        ui.label(item.get('description') or 'No English description supplied by NVD.').classes('text-sm line-clamp-2')
-                        for entry in impact_map.get(item['id']) or ():
-                            who = ' · '.join(p for p in (entry.get('publisher'), entry.get('tracking_id')) if p)
-                            prefix = f'{who} impact: ' if who else 'Vendor impact: '
-                            ui.label(prefix + entry['impact']).classes('text-xs text-blue-900 bg-blue-50 rounded px-2 py-1 line-clamp-2')
-                        if item.get('rule_ids'):
+                            target_id = target_select.value
+                            attach_btn.disable()
                             try:
-                                parsed_rids = json.loads(item['rule_ids'])
-                            except ValueError:
-                                parsed_rids = []
-                            if not isinstance(parsed_rids, list):
-                                parsed_rids = []
-                            matched_rules = [rules[rid] for rid in parsed_rids if rid in rules]
-                            for rule in matched_rules:
-                                ui.label('Auto-filed by: ' + rule_summary(rule)).classes('text-xs text-gray-700')
-                            if not matched_rules:
-                                ui.label('Auto-filed by a rule that is no longer present.').classes('text-xs text-gray-700')
-                        elif item.get('disposition') == 'verified':
-                            ui.label('Verified manually; remains in Inbox.').classes('text-xs text-gray-600')
-                        elif not item.get('products'):
-                            ui.label('No NVD product mapping · Manual review required.').classes('text-xs text-gray-600')
-                        elif state_filter == 'inbox':
-                            ui.label(uncovered_summary(uncovered_map.get(item['id']))).classes('text-xs text-gray-600')
-                        ui.label(f"Published {readable_date(item.get('published'))} · Updated {readable_date(item.get('modified'))}").classes('text-xs text-gray-500')
-                        with ui.row().classes('items-center gap-1 flex-wrap'):
-                            for label, disposition, hint in (('N/A', 'not_applicable', 'Not applicable; move to Reviewed'), ('Verified', 'verified', 'Confirmed affected; keep in Inbox'), ('Resolved', 'resolved', 'Remediated; move to Reviewed')):
-                                if item.get('disposition') != disposition:
-                                    ui.button(label, on_click=lambda _, cid=item['id'], value=disposition: change(lambda: store.set_disposition(cid, value), show_items.refresh)).props('outline dense').tooltip(hint)
-                            if item.get('disposition'):
-                                ui.button('Reopen', on_click=lambda _, cid=item['id']: change(lambda: store.set_disposition(cid, None), show_items.refresh)).props('flat dense').tooltip('Clear manual decision and reapply rules')
-                            ui.button('Edit notes' if item.get('notes') else 'Add note', on_click=lambda _, i=item: edit_notes(i)).props('flat dense')
-                            if has_unexcluded_product(item.get('products'), all_rules):
-                                ui.button('Rule…', on_click=lambda _, cid=item['id']: product_rule(cid)).props('flat dense').tooltip('Add product to an existing rule or create a new rule')
-                        if item.get('notes'):
-                            ui.label('Note: ' + item['notes']).classes('text-xs text-gray-600 whitespace-pre-wrap')
-                        detail_label = ('View technical details (NVD + CSAF)' if sources == 'nvd,csaf'
-                                        else 'View CSAF technical details' if sources == 'csaf'
-                                        else 'View NVD technical details')
-                        detail = ui.expansion(detail_label).classes('w-full text-xs')
-                        detail.on_value_change(lambda e, cid=item['id'], exp=detail, src=sources: load_detail(exp, cid, src) if e.value else None)
-            def move(delta):
-                page['offset'] = max(0, page['offset'] + delta)
-                show_items.refresh()
-            for field in (search, vendor, product):
-                field.on('keydown.enter', lambda: apply_filters())
-            severity.on_value_change(lambda _: apply_filters())
-            source.on_value_change(lambda _: apply_filters())
-            scope.on_value_change(lambda _: apply_filters())
-            show_items()
-            return show_items.refresh
-        with ui.tab_panel(inbox_tab):
+                                ok = await run_change(
+                                    lambda: store.add_products_to_rule(target_id, [sel['product']]),
+                                    refresh_all_views,
+                                    f"Added {sel['vendor']}/{sel['product']} to rule #{target_id}",
+                                )
+                                if ok:
+                                    dialog.close()
+                            finally:
+                                attach_btn.enable()
+
+                        attach_btn = ui.button('Add to rule', on_click=attach_to_existing).props('unelevated dense no-caps color=primary')
+
+            pair.on_value_change(lambda _: refresh_existing_rules())
+            refresh_existing_rules()
+
+            with ui.expansion('Or create a new rule', value=False).classes('w-full border border-gray-300 rounded text-sm'):
+                rule_name = ui.input('Friendly name (optional)').props('dense outlined').classes('w-full')
+                rule_kind = ui.select(
+                    {
+                        'exclude': 'Product not deployed',
+                        'deployed': 'Deployed version(s)',
+                        'baseline': 'Minimum deployed version (branch)',
+                        'older': 'Older versions not deployed',
+                    },
+                    value='exclude',
+                    label='Rule type',
+                ).props('dense outlined').classes('w-full')
+                rule_branch = ui.input('Numeric branch (e.g. 17.6)').props('dense outlined').classes('w-full')
+                rule_minimum = ui.input('Version(s) (e.g. 17.1.3.1)').props('dense outlined').classes('w-full')
+                rule_branch.set_visibility(False)
+                rule_minimum.set_visibility(False)
+                rule_reason = ui.input('Reason (required for not deployed / older)').props('dense outlined placeholder="Product not deployed"').classes('w-full')
+
+                def sync_kind(val: str) -> None:
+                    rule_branch.set_visibility(val == 'baseline')
+                    rule_minimum.set_visibility(val in ('deployed', 'baseline', 'older'))
+
+                rule_kind.on_value_change(lambda e: sync_kind(e.value))
+
+                async def save_rule() -> None:
+                    if not pairs or pair.value is None or not (0 <= pair.value < len(pairs)):
+                        notify('No product mapping available for this advisory.', type='negative')
+                        return
+                    selected = pairs[pair.value]
+                    rk = rule_kind.value
+                    rb = (rule_branch.value or '') if rk == 'baseline' else ''
+                    rm = (rule_minimum.value or '') if rk in ('deployed', 'baseline', 'older') else ''
+                    rr = rule_reason.value or ''
+                    rn = rule_name.value or ''
+                    create_btn.disable()
+                    try:
+                        ident = await asyncio.to_thread(
+                            store.add_rule, rk, selected['vendor'], [selected['product']], rb, rm, rr, rn,
+                        )
+                    except ValueError as exc:
+                        notify(str(exc), type='negative')
+                        return
+                    finally:
+                        create_btn.enable()
+                    dialog.close()
+                    refresh_all_views()
+                    count = await asyncio.to_thread(store.rule_archived_count, ident)
+                    notify(f'Rule saved · {count:,} auto-filed')
+
+                create_btn = ui.button('Create rule', on_click=save_rule).props('unelevated dense no-caps color=primary').classes('mt-2')
+
+            with ui.row().classes('w-full justify-end'):
+                ui.button('Close', on_click=dialog.close).props('outline no-caps color=grey-8')
+        dialog.open()
+
+    def render_detail_drawer() -> None:
+        detail_container.clear()
+        item = drawer_state['item']
+        if not item:
+            return
+        cid = item['id']
+        latest = store.advisories(search=cid, state='all', scope='all', limit=20)
+        fresh = next((row for row in latest if row['id'] == cid), item)
+        drawer_state['item'] = fresh
+        sources = fresh.get('sources') or 'nvd'
+        all_rules = store.rules_list(include_stats=False)
+        active_rules = [r for r in all_rules if r.get('enabled')]
+        monitored_set = {v['vendor'].casefold() for v in store.coverage()}
+        rules_by_id = {r['id']: r for r in all_rules}
+        uncovered = store.uncovered_by_cve([cid], active_rules, monitored_set).get(cid)
+        impacts = store.csaf_impacts_by_cve([cid]).get(cid) or []
+        prod_rows = store.advisory_products(cid)
+
+        with detail_container:
+            # Drawer header
+            with ui.column().classes('w-full border-b border-gray-300 px-4 py-3 bg-gray-50 gap-2.5'):
+                with ui.row().classes('w-full items-center gap-2 flex-wrap'):
+                    _severity_pill(fresh.get('severity'), fresh.get('csaf_severity'))
+                    csaf_url = fresh.get('csaf_url') or ''
+                    if 'nvd' in sources:
+                        ui.link(cid, f"https://nvd.nist.gov/vuln/detail/{quote(cid, safe='')}", new_tab=True).classes('font-mono font-bold text-base text-gray-900 hover:text-blue-800')
+                    elif csaf_url.startswith(('https://', 'http://')):
+                        ui.link(cid, csaf_url, new_tab=True).classes('font-mono font-bold text-base text-gray-900 hover:text-blue-800')
+                    else:
+                        ui.label(cid).classes('font-mono font-bold text-base text-gray-900')
+                    if sources == 'nvd,csaf':
+                        ui.badge('NVD + CSAF', color='blue-8')
+                    elif sources == 'csaf':
+                        ui.badge('CSAF', color='deep-orange-8')
+                    if fresh.get('disposition'):
+                        d_label = {'not_applicable': 'N/A', 'verified': 'VERIFIED', 'resolved': 'RESOLVED', 'completed': 'COMPLETED'}.get(fresh['disposition'], fresh['disposition'].upper())
+                        ui.badge(d_label, color='grey-8')
+                    if fresh.get('changed_since_review'):
+                        ui.badge('Changed', color='orange-9')
+                    ui.space()
+                    ui.button('Close', icon='close', on_click=lambda: detail_drawer.set_value(False)).props('outline dense no-caps size=sm color=grey-8')
+
+                # Action bar with clear buttons
+                with ui.row().classes('w-full items-center gap-2 flex-wrap'):
+                    for label, disp_val, color in (('N/A', 'not_applicable', 'grey-9'), ('Verify', 'verified', 'primary'), ('Resolve', 'resolved', 'positive')):
+                        if fresh.get('disposition') != disp_val:
+                            ui.button(
+                                label,
+                                on_click=lambda _, v=disp_val: change(lambda: store.set_disposition(cid, v), refresh_all_views),
+                            ).props(f'outline dense no-caps size=sm color={color}')
+                    if fresh.get('disposition'):
+                        ui.button(
+                            'Reopen',
+                            on_click=lambda: change(lambda: store.set_disposition(cid, None), refresh_all_views),
+                        ).props('outline dense no-caps size=sm color=grey-8')
+                    if has_unexcluded_product(fresh.get('products'), all_rules):
+                        ui.button('Add to rule', icon='tune', on_click=lambda: open_product_rule_dialog(cid)).props('unelevated dense no-caps size=sm color=primary')
+
+            # Drawer tabs
+            with ui.tabs().props('dense no-caps align=left indicator-color=primary active-color=primary').classes('w-full border-b border-gray-300 px-3 bg-white text-gray-800') as dtabs:
+                d_overview = ui.tab('Overview')
+                d_csaf = ui.tab('CSAF') if 'csaf' in sources else None
+                d_nvd = ui.tab('NVD / CNA') if 'nvd' in sources else None
+
+            with ui.scroll_area().classes('w-full flex-1'):
+                with ui.tab_panels(dtabs, value=d_overview).classes('w-full bg-white'):
+                    with ui.tab_panel(d_overview).classes('p-4'):
+                        with ui.column().classes('w-full gap-3'):
+                            if fresh.get('rule_ids'):
+                                try:
+                                    rids = json.loads(fresh['rule_ids'])
+                                except ValueError:
+                                    rids = []
+                                matched_rules = [rules_by_id[rid] for rid in (rids if isinstance(rids, list) else []) if rid in rules_by_id]
+                                with ui.column().classes('w-full bg-emerald-50 border border-emerald-300 rounded-md p-3 gap-1'):
+                                    ui.label('Auto-filed').classes('text-xs font-bold text-emerald-950')
+                                    for rule in matched_rules:
+                                        ui.label(rule_summary(rule)).classes('text-sm text-emerald-950')
+                                    if fresh.get('reason'):
+                                        ui.label(fresh['reason']).classes('text-xs text-emerald-900')
+                            elif fresh.get('disposition') == 'verified':
+                                ui.label('Verified manually — stays in Inbox until resolved.').classes('text-sm text-blue-950 bg-blue-50 border border-blue-300 rounded-md p-3 w-full')
+                            elif not fresh.get('products'):
+                                ui.label('No product mapping — manual review required.').classes('text-sm text-amber-950 bg-amber-50 border border-amber-300 rounded-md p-3 w-full')
+                            elif fresh.get('state') == 'inbox':
+                                affected_line, unruled_line = format_inbox_reasons(uncovered, active_rules, limit=4)
+                                if affected_line:
+                                    with ui.column().classes('w-full bg-rose-50 border border-rose-300 rounded-md p-3 gap-1'):
+                                        ui.label(affected_line).classes('text-sm font-semibold text-rose-950 break-words')
+                                        ui.label('A rule matches this product, but your configured version is affected or could not be safely ruled out.').classes('text-xs text-rose-900')
+                                if unruled_line:
+                                    with ui.row().classes('w-full items-center justify-between gap-2 bg-amber-50 border border-amber-300 rounded-md p-3'):
+                                        ui.label(unruled_line).classes('text-sm font-medium text-amber-950 flex-1 break-words')
+                                        if has_unexcluded_product(fresh.get('products'), all_rules):
+                                            ui.button('Rule…', on_click=lambda: open_product_rule_dialog(cid)).props('unelevated dense no-caps size=sm color=primary')
+                                if not affected_line and not unruled_line:
+                                    ui.label(uncovered_summary(uncovered)).classes('text-sm font-medium text-amber-950 bg-amber-50 border border-amber-300 rounded-md p-3 w-full break-words')
+
+                            nvd_sev = (fresh.get('severity') or '').upper()
+                            csaf_sev = (fresh.get('csaf_severity') or '').upper()
+                            if csaf_sev and nvd_sev and csaf_sev != nvd_sev:
+                                ui.label(
+                                    f'Vendor CSAF rates this {csaf_sev} vs NVD {nvd_sev} — see the CSAF tab for the vendor CVSS vector.'
+                                ).classes('text-xs font-medium text-blue-950 bg-blue-50 border border-blue-200 rounded-md px-3 py-2 w-full')
+
+                            for imp in impacts:
+                                who = ' · '.join(p for p in (imp.get('publisher'), imp.get('tracking_id')) if p)
+                                with ui.column().classes('w-full bg-blue-50 border border-blue-200 rounded-md p-3 gap-0.5'):
+                                    ui.label(f'{who} impact' if who else 'Vendor impact').classes('text-xs font-bold text-blue-950')
+                                    ui.label(imp['impact']).classes('text-sm text-blue-950 whitespace-pre-wrap break-words')
+
+                            with ui.column().classes('w-full gap-1'):
+                                ui.label('Description').classes('text-xs font-bold uppercase tracking-wide text-gray-700')
+                                ui.label(fresh.get('description') or 'No English description supplied.').classes('text-sm text-gray-900 whitespace-pre-wrap break-words leading-relaxed')
+
+                            if prod_rows:
+                                with ui.column().classes('w-full gap-1.5'):
+                                    ui.label(f'Mapped products ({len(prod_rows)})').classes('text-xs font-bold uppercase tracking-wide text-gray-700')
+                                    with ui.row().classes('w-full gap-1.5 flex-wrap'):
+                                        for pr in prod_rows[:24]:
+                                            is_mon = pr['vendor'].casefold() in monitored_set
+                                            chip_cls = 'bg-gray-100 text-gray-900 border-gray-300' if is_mon else 'bg-gray-50 text-gray-600 border-gray-200'
+                                            ui.label(f"{pr['vendor']} / {pr['product']}").classes(f'font-mono text-xs px-2 py-0.5 rounded border break-all {chip_cls}')
+                                        if len(prod_rows) > 24:
+                                            ui.label(f'+{len(prod_rows) - 24} more').classes('text-xs text-gray-600')
+
+                            with ui.column().classes('w-full gap-1.5 pt-2 border-t border-gray-200'):
+                                ui.label('Notes').classes('text-xs font-bold uppercase tracking-wide text-gray-700')
+                                note_box = ui.textarea(value=fresh.get('notes') or '', placeholder='Add triage notes…').props('rows=2 dense outlined').classes('w-full text-sm')
+
+                                def save_inline_note() -> None:
+                                    if change(lambda: store.set_notes(cid, note_box.value or ''), refresh_all_views):
+                                        notify('Notes saved')
+
+                                with ui.row().classes('w-full items-center justify-between'):
+                                    ui.label(f"Published {_short_date(fresh.get('published'))} · Updated {_short_date(fresh.get('modified'))}").classes('text-xs text-gray-600')
+                                    ui.button('Save note', on_click=save_inline_note).props('unelevated dense no-caps size=sm color=primary')
+
+                    if d_csaf is not None:
+                        with ui.tab_panel(d_csaf).classes('p-4'):
+                            show_csaf_detail(cid)
+
+                    if d_nvd is not None:
+                        with ui.tab_panel(d_nvd).classes('p-4'):
+                            show_nvd_detail(cid)
+
+    def open_detail(item: dict[str, Any]) -> None:
+        drawer_state['item'] = item
+        render_detail_drawer()
+        detail_drawer.set_value(True)
+
+    # --- Advisory List Panel (Inbox & History) ---
+    def advisory_panel(state_filter: str):
+        page = {'offset': 0}
+        extra_filters = {'vendor': '', 'product': '', 'source': ''}
+        current_csv = {'query': ''}
+
+        # Clean bounded toolbar card
+        with ui.row().classes('w-full bg-white border border-gray-300 rounded-lg px-3 py-2.5 items-center gap-2.5 flex-wrap'):
+            scope = ui.toggle(
+                {'covered': 'Monitored', 'unmapped': 'Unmapped', 'all': 'All'},
+                value='covered',
+            ).props('dense no-caps unelevated toggle-color=primary color=grey-3 text-color=grey-10 size=sm')
+            search = ui.input(placeholder='Search CVE or description…').props('dense outlined clearable').classes('w-60')
+            severity = ui.select(
+                {'': 'All severities', 'CRITICAL': 'Critical', 'HIGH': 'High', 'MEDIUM': 'Medium', 'LOW': 'Low', 'NONE': 'None'},
+                value='',
+            ).props('dense outlined').classes('w-36')
+
+            with ui.button('Filters', icon='filter_list').props('outline dense no-caps size=sm color=grey-9') as filter_btn:
+                with ui.menu().classes('p-3 w-72') as filter_menu:
+                    ui.label('Additional filters').classes('text-xs font-bold text-gray-700 mb-2')
+                    vendor_in = ui.input('Vendor').props('dense outlined clearable').classes('w-full mb-2')
+                    product_in = ui.input('Product').props('dense outlined clearable').classes('w-full mb-2')
+                    source_in = ui.select({'': 'All sources', 'nvd': 'NVD', 'csaf': 'CSAF'}, value='', label='Source').props('dense outlined').classes('w-full mb-2')
+
+                    def apply_extra() -> None:
+                        extra_filters['vendor'] = (vendor_in.value or '').strip()
+                        extra_filters['product'] = (product_in.value or '').strip()
+                        extra_filters['source'] = source_in.value or ''
+                        filter_menu.close()
+                        apply_filters()
+
+                    with ui.row().classes('w-full justify-end gap-2'):
+                        ui.button('Reset', on_click=lambda: (setattr(vendor_in, 'value', ''), setattr(product_in, 'value', ''), setattr(source_in, 'value', ''), apply_extra())).props('outline dense no-caps size=sm color=grey-8')
+                        ui.button('Apply', on_click=apply_extra).props('unelevated dense no-caps size=sm color=primary')
+
+            ui.button('Clear', on_click=lambda: clear_filters()).props('outline dense no-caps size=sm color=grey-8')
+            ui.space()
+            ui.button('Export CSV', icon='download', on_click=lambda: ui.download('/api/export?' + current_csv['query'])).props('outline dense no-caps size=sm color=grey-9')
+
+        def apply_filters() -> None:
+            page['offset'] = 0
+            has_extra = bool(extra_filters['vendor'] or extra_filters['product'] or extra_filters['source'])
+            filter_btn.props('color=primary' if has_extra else 'color=grey-9')
+            show_items.refresh()
+
+        def clear_filters() -> None:
+            search.value = ''
+            severity.value = ''
+            vendor_in.value = ''
+            product_in.value = ''
+            source_in.value = ''
+            extra_filters.update(vendor='', product='', source='')
+            apply_filters()
+
+        @ui.refreshable
+        def show_items() -> None:
+            query = dict(
+                search=search.value or '',
+                vendor=extra_filters['vendor'],
+                product=extra_filters['product'],
+                severity=severity.value or '',
+                source=extra_filters['source'],
+                state=state_filter,
+                scope=scope.value,
+                limit=50,
+                offset=page['offset'],
+            )
+            total = store.advisory_count(**{k: query[k] for k in ('search', 'vendor', 'product', 'severity', 'state', 'scope', 'source')})
+            items = store.advisories(**query)
+            all_rules = store.rules_list(include_stats=False) if items else []
+            rules_by_id = {rule['id']: rule for rule in all_rules}
+            monitored = store.coverage()
+            monitored_set = {v['vendor'].casefold() for v in monitored}
+            active_rules = [rule for rule in all_rules if rule.get('enabled')]
+            inbox_ids = [
+                item['id'] for item in items
+                if state_filter == 'inbox' and item.get('products') and not item.get('rule_ids') and item.get('disposition') != 'verified'
+            ]
+            uncovered_map = store.uncovered_by_cve(inbox_ids, active_rules, monitored_set) if inbox_ids else {}
+            current_csv['query'] = urlencode({k: v for k, v in query.items() if k not in ('limit', 'offset')})
+
+            start_idx = page['offset'] + 1 if items else 0
+            end_idx = page['offset'] + len(items)
+            with ui.row().classes('w-full items-center justify-between px-1 py-1.5'):
+                with ui.row().classes('items-center gap-2'):
+                    count_text = f'Showing {start_idx:,}–{end_idx:,} of {total:,}' if total else '0 advisories'
+                    ui.label(count_text).classes('text-sm font-medium text-gray-800')
+                    if scope.value == 'covered' and monitored:
+                        ui.label('· Monitored: ' + ', '.join(v['vendor'] for v in monitored)).classes('text-xs text-gray-600')
+                with ui.row().classes('items-center gap-1.5'):
+                    prev_btn = ui.button('Previous', icon='chevron_left', on_click=lambda: move(-50)).props('outline dense no-caps size=sm color=grey-9')
+                    prev_btn.set_visibility(page['offset'] > 0)
+                    next_btn = ui.button('Next', icon='chevron_right', on_click=lambda: move(50)).props('outline dense no-caps size=sm color=grey-9')
+                    next_btn.set_visibility(page['offset'] + 50 < total)
+
+            if scope.value == 'covered' and not monitored:
+                with ui.column().classes('w-full bg-white border border-gray-300 rounded-lg p-8 items-center gap-2'):
+                    ui.label('No monitored vendors yet').classes('text-base font-semibold text-gray-900')
+                    ui.label('Add a vendor in Fleet to focus your Inbox, or switch scope to All.').classes('text-sm text-gray-700')
+                    ui.button('Configure Fleet', on_click=lambda: tabs.set_value(fleet_tab)).props('unelevated no-caps color=primary')
+                return
+            if not items:
+                with ui.column().classes('w-full bg-white border border-gray-300 rounded-lg p-8 items-center gap-1'):
+                    ui.label('All clear').classes('text-base font-semibold text-gray-800')
+                    ui.label('No matching advisories in this view.').classes('text-sm text-gray-600')
+                return
+
+            with ui.column().classes('w-full max-w-full bg-white border border-gray-300 rounded-lg divide-y divide-gray-200 gap-0 overflow-hidden'):
+                for item in items:
+                    cid = item['id']
+                    sources = item.get('sources') or 'nvd'
+                    unc = uncovered_map.get(cid)
+                    with ui.column().classes('w-full max-w-full px-4 py-3 hover:bg-gray-50 transition-colors gap-1.5 overflow-hidden'):
+                        # Top row: identity + badges on left, clear real buttons on right
+                        with ui.row().classes('w-full items-center justify-between gap-2 flex-wrap'):
+                            with ui.row().classes('items-center gap-2 flex-wrap cursor-pointer').on('click', lambda _, it=item: open_detail(it)):
+                                _severity_pill(item.get('severity'), item.get('csaf_severity'))
+                                ui.label(cid).classes('font-mono text-sm font-bold text-gray-900 hover:text-blue-800')
+                                if sources == 'nvd,csaf':
+                                    ui.label('NVD + CSAF').classes('text-xs font-semibold px-2 py-0.5 rounded bg-blue-100 text-blue-900')
+                                elif sources == 'csaf':
+                                    ui.label('CSAF').classes('text-xs font-semibold px-2 py-0.5 rounded bg-orange-100 text-orange-900')
+                                if item.get('disposition'):
+                                    d_lbl = {'not_applicable': 'N/A', 'verified': 'VERIFIED', 'resolved': 'RESOLVED', 'completed': 'DONE'}.get(item['disposition'], item['disposition'].upper())
+                                    d_cls = 'bg-blue-700 text-white' if item['disposition'] == 'verified' else 'bg-gray-700 text-white'
+                                    ui.label(d_lbl).classes(f'text-xs font-semibold px-2 py-0.5 rounded {d_cls}')
+                                if item.get('changed_since_review'):
+                                    ui.label('Changed since review').classes('text-xs font-semibold px-2 py-0.5 rounded bg-orange-600 text-white')
+                                ui.label(_short_date(item.get('published'))).classes('text-xs font-medium text-gray-600')
+                                if item.get('notes'):
+                                    ui.icon('sticky_note_2', size='16px').classes('text-amber-700').tooltip(item['notes'])
+
+                            with ui.row().classes('items-center gap-1.5 flex-wrap'):
+                                if state_filter == 'inbox':
+                                    ui.button('N/A', on_click=lambda _, c=cid: change(lambda: store.set_disposition(c, 'not_applicable'), refresh_all_views)).props('outline dense no-caps size=sm color=grey-9')
+                                    if item.get('disposition') != 'verified':
+                                        ui.button('Verify', on_click=lambda _, c=cid: change(lambda: store.set_disposition(c, 'verified'), refresh_all_views)).props('outline dense no-caps size=sm color=primary')
+                                    ui.button('Resolve', on_click=lambda _, c=cid: change(lambda: store.set_disposition(c, 'resolved'), refresh_all_views)).props('outline dense no-caps size=sm color=positive')
+                                    if has_unexcluded_product(item.get('products'), all_rules):
+                                        ui.button('Rule', on_click=lambda _, c=cid: open_product_rule_dialog(c)).props('unelevated dense no-caps size=sm color=primary')
+                                elif item.get('disposition'):
+                                    ui.button('Reopen', on_click=lambda _, c=cid: change(lambda: store.set_disposition(c, None), refresh_all_views)).props('outline dense no-caps size=sm color=grey-9')
+                                ui.button('Details', on_click=lambda _, it=item: open_detail(it)).props('outline dense no-caps size=sm color=grey-8')
+
+                        # Body: clickable summary + clamped description (NEVER overflows horizontally)
+                        with ui.column().classes('w-full min-w-0 gap-1 cursor-pointer').on('click', lambda _, it=item: open_detail(it)):
+                            if state_filter == 'inbox' and unc:
+                                affected_line, unruled_line = format_inbox_reasons(unc, active_rules, limit=3)
+                                if affected_line:
+                                    ui.label(affected_line).classes('text-sm font-semibold text-rose-900 break-words')
+                                if unruled_line:
+                                    ui.label(unruled_line).classes('text-sm font-medium text-amber-900 break-words')
+                                if not affected_line and not unruled_line:
+                                    ui.label(uncovered_summary(unc, limit=3)).classes('text-sm font-medium text-gray-900 break-words')
+                            elif state_filter == 'auto_archived' and item.get('rule_ids'):
+                                try:
+                                    rids = json.loads(item['rule_ids'])
+                                except ValueError:
+                                    rids = []
+                                matched = [rule_short_label(rules_by_id[rid]) for rid in (rids if isinstance(rids, list) else []) if rid in rules_by_id]
+                                subline = 'Auto-filed by: ' + (', '.join(matched) if matched else (item.get('reason') or 'Rule match'))
+                                ui.label(subline).classes('text-sm font-medium text-emerald-900 break-words')
+                            elif item.get('products'):
+                                ui.label(product_summary(item['products'])).classes('text-sm font-medium text-gray-900 break-words')
+                            else:
+                                ui.label('No product mapping · Manual review required').classes('text-sm font-medium text-amber-900')
+
+                            desc = ' '.join((item.get('description') or 'No description supplied.').split())
+                            ui.label(desc).classes('text-sm text-gray-700 line-clamp-2 break-words')
+
+        def move(delta: int) -> None:
+            page['offset'] = max(0, page['offset'] + delta)
+            show_items.refresh()
+
+        search.on('keydown.enter', lambda: apply_filters())
+        search.on('clear', lambda: apply_filters())
+        severity.on_value_change(lambda _: apply_filters())
+        scope.on_value_change(lambda _: apply_filters())
+        show_items()
+        return show_items.refresh
+
+    # --- Main Page Content (strictly max-w-5xl, never horizontally scrollable) ---
+    with ui.tab_panels(tabs, value=inbox_tab).classes('w-full max-w-5xl mx-auto px-4 py-4 bg-transparent'):
+        # 1. INBOX
+        with ui.tab_panel(inbox_tab).classes('p-0 w-full'):
             inbox_refresh = advisory_panel('inbox')
-        with ui.tab_panel(archive_tab):
-            with ui.tabs().classes('w-full') as archived_tabs:
+
+        # 2. HISTORY
+        with ui.tab_panel(history_tab).classes('p-0 w-full'):
+            with ui.tabs().props('dense no-caps align=left indicator-color=primary active-color=primary').classes('mb-3 text-gray-800') as archived_tabs:
                 auto_filed = ui.tab('Auto-filed')
                 completed = ui.tab('Reviewed')
-            with ui.tab_panels(archived_tabs, value=auto_filed).classes('w-full'):
-                with ui.tab_panel(auto_filed):
+            with ui.tab_panels(archived_tabs, value=auto_filed).classes('w-full bg-transparent p-0'):
+                with ui.tab_panel(auto_filed).classes('p-0 w-full'):
                     archive_refresh = advisory_panel('auto_archived')
-                with ui.tab_panel(completed):
+                with ui.tab_panel(completed).classes('p-0 w-full'):
                     completed_refresh = advisory_panel('reviewed')
-    def refresh_rule_views():
-        show_rules.refresh()
-        show_products.refresh()
-        inbox_refresh()
-        archive_refresh()
-        completed_refresh()
-    def refresh_coverage_views():
-        show_coverage.refresh()
-        show_products.refresh()
-        show_rules.refresh()
-        inbox_refresh()
-        archive_refresh()
-        completed_refresh()
-    async def sync_and_refresh():
-        await run_sync(force=True)
-        if _sync_task:
-            await _sync_task
-        inbox_refresh()
-        archive_refresh()
-        completed_refresh()
-        show_coverage.refresh()
-        show_products.refresh()
-        show_providers.refresh()
-    async def enrich_and_refresh():
-        await run_enrich(full=False)
-        if _enrich_task:
-            await _enrich_task
-        refresh_coverage_views()
-    last_generation = sync_generation
-    def refresh_after_background_sync():
-        nonlocal last_generation
-        if sync_generation != last_generation:
-            last_generation = sync_generation
-            inbox_refresh()
-            archive_refresh()
-            completed_refresh()
-            show_coverage.refresh()
-            show_products.refresh()
-            show_providers.refresh()
-    ui.timer(5, refresh_after_background_sync)
-    def refresh_active_tab(event):
-        selected = event.value
+
+        # 3. FLEET
+        with ui.tab_panel(fleet_tab).classes('p-0 w-full'):
+            selected_products: set[str] = set()
+            prod_filter = {'search': '', 'status': 'all'}
+
+            @ui.refreshable
+            def show_fleet() -> None:
+                vendors = store.coverage()
+                vendor_names = [v['vendor'] for v in vendors]
+                if fleet_state['vendor'] not in (*vendor_names, '__all__'):
+                    fleet_state['vendor'] = vendor_names[0] if vendor_names else '__all__'
+                active_vendor: str = fleet_state['vendor']
+                is_all = active_vendor == '__all__'
+
+                with ui.row().classes('w-full bg-white border border-gray-300 rounded-lg px-3 py-2.5 items-center justify-between gap-3 flex-wrap mb-3'):
+                    with ui.row().classes('items-center gap-2 flex-wrap'):
+                        ui.label('Vendors:').classes('text-sm font-semibold text-gray-800')
+                        for vname in vendor_names:
+                            selected = vname == active_vendor
+                            ui.button(
+                                vname,
+                                on_click=lambda _, v=vname: (fleet_state.update(vendor=v), selected_products.clear(), show_fleet.refresh()),
+                            ).props(f"{'unelevated color=primary' if selected else 'outline color=grey-9'} dense no-caps size=sm")
+                        ui.button(
+                            'All rules',
+                            on_click=lambda: (fleet_state.update(vendor='__all__'), selected_products.clear(), show_fleet.refresh()),
+                        ).props(f"{'unelevated color=primary' if is_all else 'outline color=grey-8'} dense no-caps size=sm")
+
+                    with ui.row().classes('items-center gap-2'):
+                        new_vendor_in = ui.input(placeholder='Monitor vendor (e.g. cisco)').props('dense outlined').classes('w-52')
+
+                        async def add_monitored_vendor() -> None:
+                            val = (new_vendor_in.value or '').strip()
+                            if await run_change(lambda: store.add_coverage(val)):
+                                fleet_state['vendor'] = val
+                                new_vendor_in.value = ''
+                                refresh_all_views()
+
+                        new_vendor_in.on('keydown.enter', lambda: asyncio.create_task(add_monitored_vendor()))
+                        ui.button('Monitor', icon='add', on_click=add_monitored_vendor).props('unelevated dense no-caps size=sm color=primary')
+
+                if not vendor_names and not store.rules_list(include_stats=False):
+                    with ui.column().classes('w-full bg-white border border-gray-300 rounded-lg p-8 items-center gap-2'):
+                        ui.label('Start by monitoring a vendor').classes('text-base font-semibold text-gray-900')
+                        ui.label('Add a vendor above (e.g. f5, cisco, paloaltonetworks) to focus your Inbox and manage its rules, products, and aliases here.').classes('text-sm text-gray-700 text-center max-w-md')
+                    return
+
+                all_rules = store.rules_list()
+                vendor_rules = all_rules if is_all else [r for r in all_rules if r['vendor'].casefold() == active_vendor.casefold()]
+                v_aliases = store.vendor_aliases('' if is_all else active_vendor)
+                p_aliases = store.product_aliases('' if is_all else active_vendor)
+                sug_count = sum(1 for a in v_aliases if a['status'] == 'suggested') + sum(1 for a in p_aliases if a['status'] == 'suggested')
+
+                with ui.row().classes('w-full items-center justify-between mb-2 flex-wrap gap-2'):
+                    with ui.tabs().props('dense no-caps indicator-color=primary active-color=primary').classes('text-gray-800') as ftabs:
+                        f_rules = ui.tab(f'Rules ({len(vendor_rules)})')
+                        f_products = ui.tab('Products') if not is_all else None
+                        alias_label = f'Aliases ({sug_count} suggested)' if sug_count else 'Aliases'
+                        f_aliases = ui.tab(alias_label)
+                    with ui.row().classes('items-center gap-2'):
+                        if not is_all:
+                            ui.button(
+                                f'Remove {active_vendor}',
+                                on_click=lambda v=active_vendor: asyncio.create_task(run_change(lambda: store.remove_coverage(v), refresh_all_views)),
+                            ).props('outline dense no-caps size=sm color=negative')
+                        ui.button(
+                            'New rule',
+                            icon='add',
+                            on_click=lambda: open_rule_dialog(initial_vendor='' if is_all else active_vendor),
+                        ).props('unelevated dense no-caps size=sm color=primary')
+
+                def confirm_delete_rule(rule: dict[str, Any]) -> None:
+                    with dialog_host, ui.dialog() as dialog, ui.card():
+                        ui.label(f"Delete rule #{rule['id']} ({rule_short_label(rule)})?").classes('font-semibold text-gray-900')
+                        ui.label('Its automatically filed advisories will be re-evaluated.').classes('text-sm text-gray-700')
+                        with ui.row().classes('justify-end w-full gap-2 mt-2'):
+                            ui.button('Cancel', on_click=dialog.close).props('outline no-caps color=grey-8')
+                            async def do_delete() -> None:
+                                dialog.close()
+                                await run_change(lambda: store.delete_rule(rule['id']), refresh_all_views, 'Rule deleted')
+                            ui.button('Delete', on_click=do_delete).props('unelevated no-caps color=negative')
+                    dialog.open()
+
+                with ui.tab_panels(ftabs, value=f_rules).classes('w-full bg-transparent p-0'):
+                    # Fleet -> Rules
+                    with ui.tab_panel(f_rules).classes('p-0 w-full'):
+                        if not vendor_rules:
+                            with ui.column().classes('w-full bg-white border border-gray-300 rounded-lg p-6 items-center gap-1'):
+                                ui.label('No rules yet').classes('text-sm font-semibold text-gray-800')
+                                ui.label('Create a rule above or from the Products tab to auto-file irrelevant advisories.').classes('text-sm text-gray-600')
+                        else:
+                            with ui.column().classes('w-full bg-white border border-gray-300 rounded-lg divide-y divide-gray-200 gap-0'):
+                                for rule in vendor_rules:
+                                    patterns = rule.get('patterns') or rules_engine.product_patterns(rule['product'])
+                                    k_label, k_cls = _RULE_KIND_BADGE.get(rule['kind'], (rule['kind'], 'bg-gray-100 text-gray-800'))
+                                    title = (rule.get('name') or '').strip() or (patterns[0] if len(patterns) == 1 else f"{rule['vendor']} ({len(patterns)} patterns)")
+                                    matched_prods = rule.get('matched_product_count', len(patterns))
+                                    with ui.row().classes('w-full items-center justify-between gap-3 px-4 py-3 flex-wrap'):
+                                        with ui.column().classes('flex-1 min-w-60 gap-1'):
+                                            with ui.row().classes('items-center gap-2 flex-wrap'):
+                                                ui.label(title).classes('text-sm font-bold text-gray-900')
+                                                ui.label(k_label).classes(f'text-xs font-semibold px-2 py-0.5 rounded {k_cls}')
+                                                if rule.get('minimum_version'):
+                                                    ver_txt = f"branch {rule['branch']} · ≥ {rule['minimum_version']}" if rule['kind'] == 'baseline' else str(rule['minimum_version'])
+                                                    ui.label(ver_txt).classes('font-mono text-xs font-semibold bg-gray-100 border border-gray-300 text-gray-900 px-2 py-0.5 rounded')
+                                                if is_all:
+                                                    ui.label(rule['vendor']).classes('font-mono text-xs text-gray-600')
+                                            meta_bits = [
+                                                f"{rule['archived_count']:,} auto-filed",
+                                                f"{matched_prods} {'product' if matched_prods == 1 else 'products'}",
+                                                f"{rule['product_count']:,} CVEs",
+                                            ]
+                                            if (rule.get('reason') or '').strip():
+                                                meta_bits.append(rule['reason'].strip())
+                                            ui.label(' · '.join(meta_bits)).classes('text-xs text-gray-700')
+                                        with ui.row().classes('items-center gap-2 shrink-0'):
+                                            ui.switch(
+                                                'On' if rule['enabled'] else 'Off',
+                                                value=bool(rule['enabled']),
+                                                on_change=lambda e, rid=rule['id']: asyncio.create_task(
+                                                    run_change(lambda: store.set_rule_enabled(rid, e.value), refresh_all_views)
+                                                ),
+                                            ).props('dense color=primary')
+                                            ui.button('Edit', on_click=lambda _, r=rule: open_rule_dialog(existing=r)).props('outline dense no-caps size=sm color=primary')
+                                            ui.button('Delete', on_click=lambda _, r=rule: confirm_delete_rule(r)).props('outline dense no-caps size=sm color=negative')
+
+                    # Fleet -> Products
+                    if f_products is not None:
+                        with ui.tab_panel(f_products).classes('p-0 w-full'):
+                            all_items = store.vendor_products(active_vendor)
+
+                            @ui.refreshable
+                            def show_vendor_products() -> None:
+                                needle = prod_filter['search'].casefold()
+                                filtered = [
+                                    it for it in all_items
+                                    if (not needle or needle in it['product'].casefold())
+                                    and (
+                                        prod_filter['status'] == 'all'
+                                        or (prod_filter['status'] == 'unclassified' and not it['matching_rules'])
+                                        or (prod_filter['status'] == 'covered' and bool(it['matching_rules']))
+                                    )
+                                ]
+                                with ui.row().classes('w-full bg-white border border-gray-300 rounded-lg px-3 py-2 items-center gap-2 flex-wrap mb-2'):
+                                    p_search = ui.input(value=prod_filter['search'], placeholder='Filter products…').props('dense outlined clearable').classes('w-56')
+                                    p_status = ui.toggle(
+                                        {'all': 'All', 'unclassified': 'Unclassified', 'covered': 'Covered'},
+                                        value=prod_filter['status'],
+                                    ).props('dense no-caps unelevated toggle-color=primary color=grey-3 text-color=grey-10 size=sm')
+                                    p_search.on('keydown.enter', lambda: (prod_filter.update(search=(p_search.value or '').strip()), show_vendor_products.refresh()))
+                                    p_search.on('clear', lambda: (prod_filter.update(search=''), show_vendor_products.refresh()))
+                                    p_status.on_value_change(lambda e: (prod_filter.update(status=e.value), show_vendor_products.refresh()))
+                                    ui.space()
+                                    ui.label(f'{len(filtered)} of {len(all_items)}').classes('text-xs font-medium text-gray-700')
+                                    ui.button('Select visible', on_click=lambda: (selected_products.update(i['product'] for i in filtered), show_vendor_products.refresh())).props('outline dense no-caps size=sm color=grey-9')
+                                    if selected_products:
+                                        ui.button('Clear', on_click=lambda: (selected_products.clear(), show_vendor_products.refresh())).props('outline dense no-caps size=sm color=grey-8')
+
+                                if selected_products:
+                                    with ui.row().classes('w-full bg-blue-50 border border-blue-300 rounded-lg px-3 py-2.5 items-center gap-2 flex-wrap mb-2'):
+                                        ui.label(f'{len(selected_products)} selected').classes('text-sm font-semibold text-blue-950')
+                                        if vendor_rules:
+                                            t_rule = ui.select(
+                                                {r['id']: f"#{r['id']} · {rule_short_label(r)}" for r in vendor_rules},
+                                                value=vendor_rules[0]['id'],
+                                            ).props('dense outlined bg-color=white').classes('w-72')
+
+                                            async def assign_selected() -> None:
+                                                if t_rule.value is None:
+                                                    return
+                                                target_id = t_rule.value
+                                                prods = sorted(selected_products)
+                                                n = len(prods)
+                                                if await run_change(
+                                                    lambda: store.add_products_to_rule(target_id, prods),
+                                                    None,
+                                                    f'Added {n} products to rule #{target_id}',
+                                                ):
+                                                    selected_products.clear()
+                                                    refresh_all_views()
+
+                                            ui.button('Add to rule', on_click=assign_selected).props('unelevated dense no-caps size=sm color=primary')
+                                        ui.button(
+                                            'New rule from selected',
+                                            on_click=lambda: open_rule_dialog(initial_vendor=active_vendor, initial_products='\n'.join(sorted(selected_products))),
+                                        ).props('outline dense no-caps size=sm color=primary')
+
+                                if not filtered:
+                                    ui.label('No matching products.').classes('text-sm text-gray-700 p-4')
+                                    return
+
+                                with ui.column().classes('w-full bg-white border border-gray-300 rounded-lg divide-y divide-gray-200 gap-0 overflow-hidden'):
+                                    for item in filtered[:250]:
+                                        pname = item['product']
+                                        with ui.row().classes('w-full items-center gap-3 px-3 py-2 hover:bg-gray-50 flex-wrap'):
+                                            def toggle_p(e, p=pname):
+                                                if e.value:
+                                                    selected_products.add(p)
+                                                else:
+                                                    selected_products.discard(p)
+                                                show_vendor_products.refresh()
+                                            ui.checkbox(value=pname in selected_products, on_change=toggle_p).props('dense')
+                                            ui.label(pname).classes('font-mono text-sm text-gray-900 flex-1 min-w-48 break-all')
+                                            ui.label(f"{item['cve_count']:,} CVEs").classes('text-xs font-medium text-gray-700 shrink-0')
+                                            inbox_cnt = item['inbox_count'] or 0
+                                            if inbox_cnt:
+                                                ui.label(f'{inbox_cnt:,} inbox').classes('text-xs font-semibold text-amber-900 bg-amber-100 px-2 py-0.5 rounded shrink-0')
+                                            if item['matching_rules']:
+                                                mr = item['matching_rules'][0]
+                                                extra_r = f' +{len(item["matching_rules"]) - 1}' if len(item['matching_rules']) > 1 else ''
+                                                ui.label(rule_short_label(mr) + extra_r).classes('text-xs font-medium px-2 py-0.5 rounded bg-blue-100 text-blue-900 shrink-0')
+                                            else:
+                                                ui.label('Unclassified').classes('text-xs font-semibold px-2 py-0.5 rounded bg-orange-100 text-orange-900 shrink-0')
+                                if len(filtered) > 250:
+                                    ui.label(f'Showing first 250 of {len(filtered)}; use the filter above to narrow down.').classes('text-xs text-gray-600 mt-1')
+
+                            show_vendor_products()
+
+                    # Fleet -> Aliases
+                    with ui.tab_panel(f_aliases).classes('p-0 w-full'):
+                        with ui.column().classes('w-full gap-3'):
+                            approved_va = [a for a in v_aliases if a['status'] == 'approved']
+                            suggested_va = [a for a in v_aliases if a['status'] == 'suggested']
+                            with ui.column().classes('w-full bg-white border border-gray-300 rounded-lg p-4 gap-3'):
+                                with ui.row().classes('w-full items-center justify-between flex-wrap gap-2'):
+                                    with ui.column().classes('gap-0'):
+                                        ui.label('Vendor aliases').classes('text-base font-semibold text-gray-900')
+                                        ui.label('Alternate CNA vendor names mapped to canonical vendor slugs.').classes('text-sm text-gray-700')
+                                    if not is_all:
+                                        with ui.row().classes('items-center gap-2'):
+                                            va_in = ui.input(placeholder=f'Add CNA alias for {active_vendor}…').props('dense outlined').classes('w-56')
+
+                                            def add_va(v=active_vendor, inp=va_in) -> None:
+                                                if change(lambda: store.add_vendor_alias(inp.value or '', v), refresh_all_views):
+                                                    inp.value = ''
+
+                                            va_in.on('keydown.enter', lambda: add_va())
+                                            ui.button('Add alias', on_click=add_va).props('unelevated dense no-caps size=sm color=primary')
+
+                                if suggested_va:
+                                    with ui.column().classes('w-full bg-amber-50 border border-amber-300 rounded-md p-3 gap-2'):
+                                        ui.label(f'Suggested ({len(suggested_va)})').classes('text-xs font-bold text-amber-950')
+                                        for sug in suggested_va[:15]:
+                                            cnt = sug.get('cve_count') or sug.get('evidence_count') or 0
+                                            conf = int(round((sug.get('confidence') or 0) * 100))
+                                            with ui.row().classes('w-full items-center gap-2 flex-wrap'):
+                                                ui.label(f"{sug['alias']} → {sug['canonical_vendor']}").classes('font-mono text-sm font-semibold text-amber-950')
+                                                ui.label(f"{sug.get('reason') or sug['origin']} · {conf}% · {cnt:,} CVEs").classes('text-xs text-amber-900 flex-1')
+                                                ui.button('Approve', on_click=lambda _, a=sug['alias']: change(lambda: store.set_vendor_alias_status(a, 'approved'), refresh_all_views)).props('unelevated dense no-caps size=sm color=positive')
+                                                ui.button('Dismiss', on_click=lambda _, a=sug['alias']: change(lambda: store.set_vendor_alias_status(a, 'rejected'), refresh_all_views)).props('outline dense no-caps size=sm color=negative')
+
+                                if approved_va:
+                                    with ui.row().classes('w-full gap-2 flex-wrap'):
+                                        for al in approved_va[:40]:
+                                            cnt = al.get('cve_count') or 0
+                                            label_txt = f"{al['alias']} → {al['canonical_vendor']}" if is_all else al['alias']
+                                            meta_txt = f" ({al['origin']}" + (f', {cnt:,})' if cnt else ')')
+                                            with ui.row().classes('items-center gap-1 bg-gray-100 border border-gray-300 rounded px-2.5 py-1'):
+                                                ui.label(label_txt + meta_txt).classes('text-xs font-medium text-gray-900')
+                                                ui.button('×', on_click=lambda _, a=al['alias']: change(lambda: store.delete_vendor_alias(a), refresh_all_views)).props('outline dense size=xs color=grey-8').tooltip('Remove alias')
+                                        if len(approved_va) > 40:
+                                            ui.label(f'+{len(approved_va) - 40} more').classes('text-xs text-gray-600')
+                                else:
+                                    ui.label('No active vendor aliases for this selection.').classes('text-sm text-gray-600')
+
+                            approved_pa = [a for a in p_aliases if a['status'] == 'approved']
+                            suggested_pa = [a for a in p_aliases if a['status'] == 'suggested']
+                            with ui.column().classes('w-full bg-white border border-gray-300 rounded-lg p-4 gap-3'):
+                                with ui.row().classes('w-full items-center justify-between flex-wrap gap-2'):
+                                    with ui.column().classes('gap-0'):
+                                        ui.label('Product aliases').classes('text-base font-semibold text-gray-900')
+                                        ui.label('Map alternate CNA or CSAF product names onto canonical products so existing rules apply automatically.').classes('text-sm text-gray-700')
+                                    if not is_all:
+                                        with ui.row().classes('items-center gap-2 flex-wrap'):
+                                            pa_a = ui.input(placeholder='Alias (e.g. big-ip_cnf)').props('dense outlined').classes('w-48')
+                                            pa_c = ui.input(placeholder='Canonical (e.g. big-ip_next)').props('dense outlined').classes('w-48')
+
+                                            def add_pa(v=active_vendor, a_in=pa_a, c_in=pa_c) -> None:
+                                                if change(lambda: store.add_product_alias(v, a_in.value or '', c_in.value or ''), refresh_all_views):
+                                                    a_in.value = ''
+                                                    c_in.value = ''
+
+                                            pa_c.on('keydown.enter', lambda: add_pa())
+                                            ui.button('Add alias', on_click=add_pa).props('unelevated dense no-caps size=sm color=primary')
+
+                                if suggested_pa:
+                                    with ui.column().classes('w-full bg-amber-50 border border-amber-300 rounded-md p-3 gap-2'):
+                                        ui.label(f'Suggested ({len(suggested_pa)})').classes('text-xs font-bold text-amber-950')
+                                        for sug in suggested_pa[:15]:
+                                            conf = int(round((sug.get('confidence') or 0) * 100))
+                                            with ui.row().classes('w-full items-center gap-2 flex-wrap'):
+                                                ui.label(f"{sug['vendor']}: {sug['alias_product']} → {sug['canonical_product']}").classes('font-mono text-xs font-semibold text-amber-950 flex-1 break-all')
+                                                ui.label(f'{conf}%').classes('text-xs text-amber-900')
+                                                ui.button('Approve', on_click=lambda _, v=sug['vendor'], ap=sug['alias_product']: change(lambda: store.set_product_alias_status(v, ap, 'approved'), refresh_all_views)).props('unelevated dense no-caps size=sm color=positive')
+                                                ui.button('Dismiss', on_click=lambda _, v=sug['vendor'], ap=sug['alias_product']: change(lambda: store.set_product_alias_status(v, ap, 'rejected'), refresh_all_views)).props('outline dense no-caps size=sm color=negative')
+
+                                if approved_pa:
+                                    with ui.row().classes('w-full gap-2 flex-wrap'):
+                                        for pa in approved_pa[:40]:
+                                            prefix = f"{pa['vendor']}: " if is_all else ''
+                                            with ui.row().classes('items-center gap-1 bg-gray-100 border border-gray-300 rounded px-2.5 py-1'):
+                                                ui.label(f"{prefix}{pa['alias_product']} → {pa['canonical_product']} ({pa['origin']})").classes('font-mono text-xs text-gray-900')
+                                                ui.button('×', on_click=lambda _, v=pa['vendor'], ap=pa['alias_product']: change(lambda: store.delete_product_alias(v, ap), refresh_all_views)).props('outline dense size=xs color=grey-8').tooltip('Remove product alias')
+                                        if len(approved_pa) > 40:
+                                            ui.label(f'+{len(approved_pa) - 40} more').classes('text-xs text-gray-600')
+                                else:
+                                    ui.label('No active product aliases for this selection.').classes('text-sm text-gray-600')
+
+            show_fleet()
+
+        # 4. SOURCES
+        with ui.tab_panel(sources_tab).classes('p-0 w-full'):
+            with ui.column().classes('w-full gap-4'):
+                with ui.column().classes('w-full bg-white border border-gray-300 rounded-lg p-4 gap-3'):
+                    with ui.row().classes('w-full items-center justify-between flex-wrap gap-2'):
+                        with ui.column().classes('gap-0.5'):
+                            ui.label('Sync & enrichment').classes('text-base font-semibold text-gray-900')
+                            ui.label('NVD and enabled CSAF feeds poll automatically; enrichment learns aliases and backfills CNA/CSAF data.').classes('text-sm text-gray-700')
+                        with ui.row().classes('items-center gap-2'):
+                            ui.button('Sync now', icon='sync', on_click=lambda: asyncio.create_task(sync_and_refresh())).props('unelevated dense no-caps size=sm color=primary')
+                            ui.button('Run enrichment', icon='auto_fix_high', on_click=lambda: asyncio.create_task(enrich_and_refresh())).props('outline dense no-caps size=sm color=primary')
+                    with ui.column().classes('w-full bg-gray-50 border border-gray-200 rounded p-3 gap-1'):
+                        ui.label().bind_text_from(globals(), 'sync_state').classes('text-sm text-gray-800')
+                        ui.label().bind_text_from(globals(), 'enrich_state').classes('text-sm text-blue-800')
+
+                with ui.column().classes('w-full bg-white border border-gray-300 rounded-lg p-4 gap-3'):
+                    ui.label('CSAF providers').classes('text-base font-semibold text-gray-900')
+                    with ui.row().classes('w-full items-end gap-2 flex-wrap'):
+                        url_input = ui.input('Provider base URL', placeholder='https://security.access.redhat.com/data/csaf/v2/advisories/').props('dense outlined').classes('flex-1 min-w-72')
+                        name_input = ui.input('Name (optional)').props('dense outlined').classes('w-40')
+                        interval_input = ui.input('Poll (sec)', placeholder='21600').props('dense outlined').classes('w-28')
+
+                        def add_provider() -> None:
+                            interval = (interval_input.value or '').strip()
+                            if change(lambda: store.add_csaf_provider(url_input.value or '', name_input.value or '', int(interval) if interval else 21600), show_providers.refresh):
+                                url_input.value = ''
+                                name_input.value = ''
+                                interval_input.value = ''
+
+                        url_input.on('keydown.enter', lambda: add_provider())
+                        ui.button('Add provider', icon='add', on_click=add_provider).props('unelevated dense no-caps size=sm color=primary')
+
+                    @ui.refreshable
+                    def show_providers() -> None:
+                        providers = store.csaf_providers()
+                        if not providers:
+                            ui.label('No CSAF providers configured yet.').classes('text-sm text-gray-700 py-2')
+                            return
+                        with ui.column().classes('w-full divide-y divide-gray-200 gap-0'):
+                            for provider in providers:
+                                every = provider['poll_interval']
+                                every_text = f'{every // 3600}h' if every >= 3600 and every % 3600 == 0 else f'{every // 60}m'
+                                with ui.row().classes('w-full items-center justify-between gap-3 py-3 flex-wrap'):
+                                    with ui.column().classes('flex-1 min-w-52 gap-0.5'):
+                                        ui.label(provider['name']).classes('text-sm font-semibold text-gray-900')
+                                        ui.label(provider['base_url']).classes('text-xs text-gray-700 break-all')
+                                        count = provider['document_count']
+                                        status = f"{count:,} {'document' if count == 1 else 'documents'} · every {every_text}"
+                                        status += f" · last sync {readable_date(provider['last_sync_at'])}" if provider['last_sync_at'] else ' · not synced yet'
+                                        ui.label(status).classes('text-xs text-gray-600')
+                                        if provider['last_error']:
+                                            ui.label(provider['last_error']).classes('text-xs font-medium text-red-700')
+                                    with ui.row().classes('items-center gap-2 shrink-0'):
+                                        ui.switch(
+                                            'On' if provider['enabled'] else 'Off',
+                                            value=bool(provider['enabled']),
+                                            on_change=lambda e, pid=provider['id']: change(lambda: store.set_csaf_provider_enabled(pid, e.value), show_providers.refresh),
+                                        ).props('dense color=primary')
+                                        ui.button('Remove', on_click=lambda _, p=provider: change(lambda: store.remove_csaf_provider(p['id']), show_providers.refresh)).props('outline dense no-caps size=sm color=negative')
+                    show_providers()
+
+    def refresh_all_views() -> None:
+        selected = tabs.value
         if selected == inbox_tab._props['name']:
             inbox_refresh()
-        elif selected == archive_tab._props['name']:
+        elif selected == history_tab._props['name']:
             if archived_tabs.value == completed._props['name']:
                 completed_refresh()
             else:
                 archive_refresh()
-        elif selected == coverage_tab._props['name']:
-            show_coverage.refresh()
-        elif selected == products_tab._props['name']:
-            show_products.refresh()
-        elif selected == rules_tab._props['name']:
-            show_rules.refresh()
+        elif selected == fleet_tab._props['name']:
+            show_fleet.refresh()
+        elif selected == sources_tab._props['name']:
+            show_providers.refresh()
+        if drawer_state['item'] and detail_drawer.value:
+            render_detail_drawer()
+
+    async def sync_and_refresh() -> None:
+        await run_sync(force=True)
+        if _sync_task:
+            await _sync_task
+        refresh_all_views()
+        show_providers.refresh()
+
+    async def enrich_and_refresh() -> None:
+        await run_enrich(full=False)
+        if _enrich_task:
+            await _enrich_task
+        refresh_all_views()
+
+    last_generation = sync_generation
+
+    def refresh_after_background_sync() -> None:
+        nonlocal last_generation
+        if sync_generation != last_generation:
+            last_generation = sync_generation
+            refresh_all_views()
+            show_providers.refresh()
+
+    ui.timer(5, refresh_after_background_sync)
+
+    def refresh_active_tab(event) -> None:
+        selected = event.value
+        if selected == inbox_tab._props['name']:
+            inbox_refresh()
+        elif selected == history_tab._props['name']:
+            if archived_tabs.value == completed._props['name']:
+                completed_refresh()
+            else:
+                archive_refresh()
+        elif selected == fleet_tab._props['name']:
+            show_fleet.refresh()
         elif selected == sources_tab._props['name']:
             show_providers.refresh()
 

@@ -445,7 +445,7 @@ def _migrate_v0_to_v1(db: sqlite3.Connection) -> None:
         monitored = _monitored(db)
         active = _enabled(db)
         if monitored and active:
-            _reevaluate_ruled_advisories(db, active, monitored)
+            _reevaluate_ruled_advisories(db, active, monitored, {}, {})
         db.execute("INSERT OR REPLACE INTO metadata VALUES ('coverage_scoped_rules_v1','1')")
 
     # 7. Compact verbose legacy triage.reason strings without changing auto-archived membership.
@@ -456,7 +456,7 @@ def _migrate_v0_to_v1(db: sqlite3.Connection) -> None:
         active = _enabled(db)
         monitored = _monitored(db)
         for row in verbose:
-            result = _evaluate(db, row['cve_id'], row['raw'], active, monitored)
+            result = _evaluate(db, row['cve_id'], row['raw'], active, monitored, {}, {})
             if result and json.dumps(result[0]) == row['rule_ids']:
                 db.execute('UPDATE triage SET reason=? WHERE cve_id=?', (result[1], row['cve_id']))
 
@@ -544,6 +544,7 @@ def initialize() -> None:
                     if fresh_db:
                         conn.execute("INSERT OR IGNORE INTO metadata(key, value) VALUES ('enrich_backfill_v2_done', '1')")
                         conn.execute("INSERT OR IGNORE INTO metadata(key, value) VALUES ('enrich_csaf_v2_done', '1')")
+                        conn.execute("INSERT OR IGNORE INTO metadata(key, value) VALUES ('csaf_version_envelopes_v1', '1')")
                     version = 2
                 violations = conn.execute('PRAGMA foreign_key_check').fetchall()
                 if violations:
@@ -556,6 +557,34 @@ def initialize() -> None:
                 raise
             conn.execute('PRAGMA foreign_keys = ON')
             conn.execute('PRAGMA optimize=0x10002')
+        if not conn.execute("SELECT 1 FROM metadata WHERE key='csaf_version_envelopes_v1'").fetchone():
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                if not conn.execute("SELECT 1 FROM metadata WHERE key='csaf_version_envelopes_v1'").fetchone():
+                    active = _enabled(conn)
+                    rule_vendors = sorted({r['vendor'] for r in active})
+                    if rule_vendors:
+                        monitored = _monitored(conn)
+                        v_aliases = _approved_vendor_aliases(conn)
+                        p_aliases = _approved_product_aliases(conn)
+                        placeholders = ','.join('?' for _ in rule_vendors)
+                        for row in conn.execute(
+                            f'''SELECT DISTINCT c.id, r.raw FROM advisory_products ap
+                                JOIN cves c ON c.id=ap.cve_id
+                                LEFT JOIN advisory_raw r ON r.cve_id=c.id
+                                LEFT JOIN triage t ON t.cve_id=c.id
+                                WHERE ap.vendor IN ({placeholders})
+                                  AND c.sources IN ('csaf', 'nvd,csaf')
+                                  AND t.completed_at IS NULL AND t.disposition IS NULL AND t.rule_ids IS NULL''',  # noqa: S608
+                            rule_vendors,
+                        ).fetchall():
+                            _decision(conn, row['id'], row['raw'], active, monitored, v_aliases, p_aliases)
+                    conn.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES ('csaf_version_envelopes_v1', '1')")
+                conn.execute('COMMIT')
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute('ROLLBACK')
+                raise
     finally:
         conn.close()
     _restrict_file(DB_PATH)
@@ -779,6 +808,8 @@ def _evaluate(
             )
             if csaf_result is not None:
                 return csaf_result
+            if has_configs or not document.get('affected'):
+                return None
             if any(_csaf_affected_products(doc, v_aliases, p_aliases) for doc in documents):
                 # Linked CSAF declared affected products and left at least one uncovered; stay in Inbox.
                 return None
@@ -1088,6 +1119,8 @@ def ingest_csaf_document(document: dict[str, Any], provider: dict[str, Any], url
         previous_links = [row['cve_id'] for row in db.execute(
             'SELECT cve_id FROM csaf_document_cves WHERE doc_id=?', (doc_id,))]
         db.execute('DELETE FROM csaf_document_cves WHERE doc_id=?', (doc_id,))
+        v_aliases = _approved_vendor_aliases(db)
+        p_aliases = _approved_product_aliases(db)
         if cve_matches:
             for cve_id in cve_matches:
                 db.execute("UPDATE cves SET sources='nvd,csaf' WHERE id=? AND sources='nvd'", (cve_id,))
@@ -1109,13 +1142,13 @@ def ingest_csaf_document(document: dict[str, Any], provider: dict[str, Any], url
                     WHERE c.id=?''', (cve_id,)).fetchone()
                 if not row:
                     continue
-                _reindex_advisory_products(db, cve_id)
-                _decision(db, cve_id, row['raw'], active, monitored)
+                _reindex_advisory_products(db, cve_id, v_aliases, p_aliases)
+                _decision(db, cve_id, row['raw'], active, monitored, v_aliases, p_aliases)
         else:
             db.execute('INSERT OR IGNORE INTO csaf_document_cves(doc_id, cve_id) VALUES (?, ?)', (doc_id, ident))
-            _reindex_advisory_products(db, ident)
+            _reindex_advisory_products(db, ident, v_aliases, p_aliases)
             raw_row = db.execute('SELECT raw FROM advisory_raw WHERE cve_id=?', (ident,)).fetchone()
-            _decision(db, ident, raw_row['raw'] if raw_row else None, active, monitored)
+            _decision(db, ident, raw_row['raw'] if raw_row else None, active, monitored, v_aliases, p_aliases)
         return True
 
 
@@ -1292,13 +1325,16 @@ def reconcile_csaf() -> int:
                 # Only retire once no CSAF document still relies exclusively on this tracking-ID row.
                 if not db.execute('SELECT 1 FROM csaf_documents WHERE cve_id=?', (owner,)).fetchone():
                     _retire_csaf_only_record(db, owner, list(dict.fromkeys(targets)), active)
-        for cve in touched_cves:
-            row = db.execute('''SELECT c.id, r.raw FROM cves c
-                LEFT JOIN advisory_raw r ON r.cve_id = c.id
-                WHERE c.id=?''', (cve,)).fetchone()
-            if row:
-                _reindex_advisory_products(db, cve)
-                _decision(db, cve, row['raw'], active, monitored)
+        if touched_cves:
+            v_aliases = _approved_vendor_aliases(db)
+            p_aliases = _approved_product_aliases(db)
+            for cve in touched_cves:
+                row = db.execute('''SELECT c.id, r.raw FROM cves c
+                    LEFT JOIN advisory_raw r ON r.cve_id = c.id
+                    WHERE c.id=?''', (cve,)).fetchone()
+                if row:
+                    _reindex_advisory_products(db, cve, v_aliases, p_aliases)
+                    _decision(db, cve, row['raw'], active, monitored, v_aliases, p_aliases)
     if merged:
         log.info('CSAF reconciliation linked %s document/CVE pair(s) into NVD advisories', merged)
     return merged
@@ -1356,11 +1392,16 @@ def _reevaluate_vendor_products(
     products: list[str],
     active: list[dict[str, Any]],
     monitored: set[str],
+    vendor_aliases: dict[str, str] | None = None,
+    product_aliases: dict[tuple[str, str], str] | None = None,
+    skip_ids: set[str] | None = None,
 ) -> None:
     """Re-evaluate non-reviewed advisories matching any (vendor, product) in products."""
     if not products:
         return
-    seen: set[str] = set()
+    v_aliases = _approved_vendor_aliases(db) if vendor_aliases is None else vendor_aliases
+    p_aliases = _approved_product_aliases(db) if product_aliases is None else product_aliases
+    seen: set[str] = set(skip_ids) if skip_ids else set()
     for i in range(0, len(products), 500):
         chunk = products[i:i + 500]
         placeholders = ','.join('?' for _ in chunk)
@@ -1376,21 +1417,27 @@ def _reevaluate_vendor_products(
         for row in rows_to_check:
             if row['id'] not in seen:
                 seen.add(row['id'])
-                _decision(db, row['id'], row['raw'], active, monitored)
+                _decision(db, row['id'], row['raw'], active, monitored, v_aliases, p_aliases)
 
 
 def _reevaluate_ruled_advisories(
     db: sqlite3.Connection,
     active: list[dict[str, Any]],
     monitored: set[str],
+    vendor_aliases: dict[str, str] | None = None,
+    product_aliases: dict[tuple[str, str], str] | None = None,
 ) -> None:
     """Re-evaluate non-reviewed advisories mentioning any enabled rule's products or globs."""
     by_vendor: dict[str, list[str]] = {}
     for rule in active:
         by_vendor.setdefault(rule['vendor'], []).extend(product_patterns(rule['product']))
+    if not by_vendor:
+        return
+    v_aliases = _approved_vendor_aliases(db) if vendor_aliases is None else vendor_aliases
+    p_aliases = _approved_product_aliases(db) if product_aliases is None else product_aliases
     for vendor, patterns in by_vendor.items():
         matched = _matching_db_products(db, vendor, patterns)
-        _reevaluate_vendor_products(db, vendor, matched, active, monitored)
+        _reevaluate_vendor_products(db, vendor, matched, active, monitored, v_aliases, p_aliases)
 
 
 def _reevaluate_coverage_change(
@@ -1401,17 +1448,19 @@ def _reevaluate_coverage_change(
 ) -> None:
     """Re-evaluate only the advisories whose automatic filing can change after a coverage update."""
     active = _enabled(db)
+    v_aliases = _approved_vendor_aliases(db)
+    p_aliases = _approved_product_aliases(db)
     if not before:
         # Transitioned from unrestricted (0 monitored vendors) to scoped coverage.
         if active:
-            _reevaluate_ruled_advisories(db, active, after)
+            _reevaluate_ruled_advisories(db, active, after, v_aliases, p_aliases)
     elif not after:
         # Transitioned back to unrestricted: re-check currently auto-archived advisories.
         for row in db.execute('''SELECT c.id, r.raw FROM triage t
                 JOIN cves c ON c.id=t.cve_id
                 LEFT JOIN advisory_raw r ON r.cve_id=c.id
                 WHERE t.completed_at IS NULL AND t.rule_ids IS NOT NULL''').fetchall():
-            _decision(db, row['id'], row['raw'], active, after)
+            _decision(db, row['id'], row['raw'], active, after, v_aliases, p_aliases)
     elif vendor.casefold() in after:
         # Added a monitored vendor: reopen any auto-archived advisory that references it.
         for row in db.execute('''SELECT DISTINCT c.id, r.raw FROM advisory_products ap
@@ -1419,7 +1468,7 @@ def _reevaluate_coverage_change(
                 JOIN cves c ON c.id=ap.cve_id
                 LEFT JOIN advisory_raw r ON r.cve_id=c.id
                 WHERE ap.vendor=? AND t.completed_at IS NULL AND t.rule_ids IS NOT NULL''', (vendor,)).fetchall():
-            _decision(db, row['id'], row['raw'], active, after)
+            _decision(db, row['id'], row['raw'], active, after, v_aliases, p_aliases)
     else:
         # Removed a monitored vendor while others remain: advisories referencing it + an active rule may now auto-file.
         if active:
@@ -1443,7 +1492,7 @@ def _reevaluate_coverage_change(
                     LEFT JOIN triage t ON t.cve_id=c.id
                     WHERE ap.vendor=? AND t.completed_at IS NULL AND t.disposition IS NULL''', (vendor,)).fetchall():
                 if row['id'] in ruled_cves:
-                    _decision(db, row['id'], row['raw'], active, after)
+                    _decision(db, row['id'], row['raw'], active, after, v_aliases, p_aliases)
 
 
 def coverage():
@@ -2033,11 +2082,26 @@ def rules_list(include_stats: bool = True) -> list[dict[str, Any]]:
         return base
 
 
-def reevaluate(db: sqlite3.Connection, vendor: str, product: str) -> None:
-    active = _enabled(db)
-    monitored = _monitored(db)
+def reevaluate(
+    db: sqlite3.Connection,
+    vendor: str,
+    product: str,
+    active: list[dict[str, Any]] | None = None,
+    monitored: set[str] | None = None,
+    vendor_aliases: dict[str, str] | None = None,
+    product_aliases: dict[tuple[str, str], str] | None = None,
+    skip_ids: set[str] | None = None,
+) -> None:
+    active_rules = _enabled(db) if active is None else active
+    monitored_set = _monitored(db) if monitored is None else monitored
     matched = _matching_db_products(db, vendor, product_patterns(product))
-    _reevaluate_vendor_products(db, vendor, matched, active, monitored)
+    _reevaluate_vendor_products(db, vendor, matched, active_rules, monitored_set, vendor_aliases, product_aliases, skip_ids)
+
+
+def rule_archived_count(ident: int) -> int:
+    """Return the number of advisories currently auto-filed by a single rule."""
+    with database() as db:
+        return int(db.execute('SELECT COUNT(*) FROM triage_rules WHERE rule_id=?', (ident,)).fetchone()[0])
 
 
 def _normalize_rule_products(product: str | list[str]) -> str:
@@ -2156,11 +2220,18 @@ def update_rule(
         )
         active = _enabled(db)
         monitored = _monitored(db)
+        v_aliases = _approved_vendor_aliases(db)
+        p_aliases = _approved_product_aliases(db)
+        checked: set[str] = set()
         for row in archived_by_rule:
-            _decision(db, row['id'], row['raw'], active, monitored)
-        reevaluate(db, old['vendor'], old['product'])
-        if old['vendor'].casefold() != vendor.casefold() or old['product'] != norm_product:
-            reevaluate(db, vendor, norm_product)
+            checked.add(row['id'])
+            _decision(db, row['id'], row['raw'], active, monitored, v_aliases, p_aliases)
+        if old['vendor'].casefold() == vendor.casefold():
+            combined_products = old['product'] if old['product'] == norm_product else f"{old['product']}\n{norm_product}"
+            reevaluate(db, vendor, combined_products, active, monitored, v_aliases, p_aliases, checked)
+        else:
+            reevaluate(db, old['vendor'], old['product'], active, monitored, v_aliases, p_aliases, checked)
+            reevaluate(db, vendor, norm_product, active, monitored, v_aliases, p_aliases, checked)
 
 
 def add_products_to_rule(ident: int, products: list[str]) -> list[str]:
@@ -2168,13 +2239,19 @@ def add_products_to_rule(ident: int, products: list[str]) -> list[str]:
     if not products:
         raise ValueError('Specify at least one product')
     with database() as db:
-        rule = db.execute('SELECT vendor,product FROM rules WHERE id=?', (ident,)).fetchone()
+        rule = db.execute('SELECT vendor,product,enabled FROM rules WHERE id=?', (ident,)).fetchone()
         if not rule:
             raise ValueError('Rule not found')
-        combined = _normalize_rule_products(product_patterns(rule['product']) + [str(p) for p in products])
+        existing_patterns = product_patterns(rule['product'])
+        existing_keys = {pat.casefold() for pat in existing_patterns}
+        combined = _normalize_rule_products(existing_patterns + [str(p) for p in products])
+        combined_patterns = product_patterns(combined)
+        added_patterns = [pat for pat in combined_patterns if pat.casefold() not in existing_keys]
         db.execute('UPDATE rules SET product=? WHERE id=?', (combined, ident))
-        reevaluate(db, rule['vendor'], combined)
-        return product_patterns(combined)
+        if rule['enabled'] and added_patterns:
+            # Adding patterns to an enabled rule can only newly cover CVEs matching the added patterns.
+            reevaluate(db, rule['vendor'], '\n'.join(added_patterns))
+        return combined_patterns
 
 
 def preview_rule_products(vendor: str, product_spec: str | list[str]) -> list[str]:
@@ -2248,9 +2325,13 @@ def delete_rule(ident):
         db.execute('DELETE FROM rules WHERE id=?', (ident,))
         active = _enabled(db)
         monitored = _monitored(db)
+        v_aliases = _approved_vendor_aliases(db)
+        p_aliases = _approved_product_aliases(db)
+        checked: set[str] = set()
         for row in archived_by_rule:
-            _decision(db, row['id'], row['raw'], active, monitored)
-        reevaluate(db, rule['vendor'], rule['product'])
+            checked.add(row['id'])
+            _decision(db, row['id'], row['raw'], active, monitored, v_aliases, p_aliases)
+        reevaluate(db, rule['vendor'], rule['product'], active, monitored, v_aliases, p_aliases, checked)
 
 
 def set_notes(cve_id: str, notes: str) -> None:
@@ -2358,8 +2439,18 @@ def advisories(search='', vendor='', product='', severity='', state='inbox', lim
         CASE WHEN c.sources != 'nvd' THEN
             COALESCE((SELECT d.url FROM csaf_documents d
                       JOIN csaf_document_cves l ON l.doc_id = d.id
-                      WHERE l.cve_id=c.id ORDER BY d.current_release DESC LIMIT 1),'')
+                      WHERE l.cve_id=c.id
+                      ORDER BY (COALESCE(d.status,'')='superseded') ASC, (d.severity IS NULL) ASC, d.current_release DESC
+                      LIMIT 1),'')
         ELSE '' END AS csaf_url,
+        CASE WHEN c.sources != 'nvd' THEN
+            (SELECT d.severity FROM csaf_documents d
+             JOIN csaf_document_cves l ON l.doc_id = d.id
+             WHERE l.cve_id=c.id AND d.severity IS NOT NULL
+               AND (d.status IS NULL OR d.status != 'superseded')
+             ORDER BY CASE d.severity WHEN 'CRITICAL' THEN 5 WHEN 'HIGH' THEN 4 WHEN 'MEDIUM' THEN 3 WHEN 'LOW' THEN 2 WHEN 'NONE' THEN 1 ELSE 0 END DESC,
+                      d.current_release DESC LIMIT 1)
+        ELSE NULL END AS csaf_severity,
         CASE WHEN t.completed_at IS NOT NULL THEN 'reviewed'
              WHEN t.rule_ids IS NOT NULL THEN 'auto_archived' ELSE 'inbox' END AS state,
         CASE WHEN t.completed_at IS NOT NULL AND t.disposition IS NULL THEN 'completed'
@@ -2426,33 +2517,47 @@ def uncovered_by_cve(
 
 
 def csaf_details(cve_id: str) -> list[dict[str, Any]]:
-    """Stored CSAF documents linked to an advisory, with display mappings for the detail view."""
-    documents = []
-    for row in rows('''SELECT d.tracking_id,d.cve_ids,r.raw,d.status,d.title,d.publisher,d.initial_release,
+    """Stored CSAF documents linked to an advisory, prioritizing active/affected advisories first."""
+    ranked: list[tuple[tuple[int, int, int], int, dict[str, Any]]] = []
+    for idx, row in enumerate(rows('''SELECT d.tracking_id,d.cve_ids,r.raw,d.status,d.title,d.publisher,d.initial_release,
             d.current_release,d.severity,d.url,d.synced_at
             FROM csaf_documents d
             JOIN csaf_document_cves l ON l.doc_id = d.id
             LEFT JOIN csaf_document_raw r ON r.doc_id = d.id
-            WHERE l.cve_id=? ORDER BY d.current_release DESC''', (cve_id,)):
+            WHERE l.cve_id=? ORDER BY d.current_release DESC''', (cve_id,))):
         parsed = _load_raw(row['raw'])
         document = parsed if isinstance(parsed, dict) else {}
         try:
             linked_cves = json.loads(row['cve_ids'] or '[]')
         except ValueError:
             linked_cves = []
-        documents.append({
+        product_status = csaf.document_product_status(document, cve_id=cve_id)
+        has_affected = bool(product_status.get('known_affected') or product_status.get('first_affected'))
+        has_active_status = any(
+            product_status.get(k)
+            for k in ('known_affected', 'first_affected', 'under_investigation', 'fixed', 'first_fixed')
+        )
+        not_affected_only = bool(product_status.get('known_not_affected')) and not has_active_status
+        is_superseded = (row['status'] or '').casefold() == 'superseded'
+        per_cve_severity = csaf.document_severity(document, cve_id=cve_id) if document else row['severity']
+        entry = {
             'tracking_id': row['tracking_id'], 'status': row['status'], 'title': row['title'],
             'publisher': row['publisher'], 'initial_release': row['initial_release'],
-            'current_release': row['current_release'], 'severity': row['severity'], 'url': row['url'],
+            'current_release': row['current_release'], 'severity': per_cve_severity, 'url': row['url'],
             'synced_at': row['synced_at'], 'cve_ids': linked_cves,
+            'not_affected_only': not_affected_only,
+            'scores': csaf.document_scores(document, cve_id=cve_id),
             'impact': csaf.document_impact(document, cve_id=cve_id),
             'notes': csaf.document_notes(document, cve_id=cve_id),
             'threats': csaf.document_threats(document, cve_id=cve_id),
             'references': csaf.document_references(document),
-            'product_status': csaf.document_product_status(document, cve_id=cve_id),
+            'product_status': product_status,
             'remediations': csaf.document_remediations(document, cve_id=cve_id),
-        })
-    return documents
+        }
+        priority = (1 if is_superseded else 0, 1 if not_affected_only else 0, 0 if has_affected else 1)
+        ranked.append((priority, idx, entry))
+    ranked.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in ranked]
 
 
 def csaf_impacts_by_cve(cve_ids: list[str]) -> dict[str, list[dict[str, str]]]:

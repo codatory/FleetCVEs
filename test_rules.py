@@ -526,6 +526,55 @@ class EvaluateCsafTest(unittest.TestCase):
         # Appliance Mode branch has no fix under 17.1.3, so 17.1.3.5 must NOT auto-file.
         self.assertIsNone(evaluate_csaf(doc, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='17.1.3.5')]))
 
+    def test_csaf_product_version_envelopes_for_ranges_hotfixes_lists_and_wildcards(self):
+        def make_ver_doc(version_text, sibling_fixed=None):
+            nodes = [{
+                'category': 'product_version', 'name': version_text,
+                'product': {
+                    'name': f'BIG-IP {version_text}', 'product_id': 'aff',
+                    'product_identification_helper': {'cpe': 'cpe:2.3:a:f5:big-ip:*:*:*:*:*:*:*:*'},
+                },
+            }]
+            status = {'known_affected': ['aff']}
+            if sibling_fixed:
+                nodes.append({
+                    'category': 'product_version', 'name': sibling_fixed,
+                    'product': {
+                        'name': f'BIG-IP {sibling_fixed}', 'product_id': 'fix',
+                        'product_identification_helper': {'cpe': 'cpe:2.3:a:f5:big-ip:*:*:*:*:*:*:*:*'},
+                    },
+                })
+                status['fixed'] = ['fix']
+            tree = {'branches': [{'category': 'product_name', 'name': 'BIG-IP', 'branches': nodes}]}
+            return self._doc([{'cve': 'CVE-2009-1387', 'product_status': status}], product_tree=tree)
+
+        # Range ending in a hotfix ('10.1.0 - 10.2.4 HF11'):
+        # Conservatively covers all of 10.2.4.* (even with a sibling 10.2.4.1 fix), but rules out 10.2.5 / 17.1.3.6!
+        doc_hf_range = make_ver_doc('10.1.0 - 10.2.4 HF11', sibling_fixed='10.2.4.1')
+        self.assertIsNone(evaluate_csaf(doc_hf_range, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='10.2.4')]))
+        self.assertIsNone(evaluate_csaf(doc_hf_range, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='10.2.4.1')]))
+        self.assertIsNotNone(evaluate_csaf(doc_hf_range, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='10.2.5')]))
+        self.assertIsNotNone(evaluate_csaf(doc_hf_range, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='17.1.3.6')]))
+
+        # Single hotfix, parenthesized 'HF and earlier', shorthand HF range, and comma list
+        for text in ('11.6.0 HF6', '11.6.0 (HF2 and earlier)', '11.6.0 HF3 - HF11', '11.6.0 HF 4 - 11.6.0 HF6', '11.5.0, 11.6.0'):
+            doc = make_ver_doc(text)
+            self.assertIsNone(evaluate_csaf(doc, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='11.6.0')]), text)
+            self.assertIsNotNone(evaluate_csaf(doc, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='17.1.3.6')]), text)
+
+        # Wildcard '.x' branch and range
+        doc_x = make_ver_doc('15.x')
+        self.assertIsNone(evaluate_csaf(doc_x, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='15.1.10')]))
+        self.assertIsNotNone(evaluate_csaf(doc_x, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='17.1.3.6')]))
+        doc_x_range = make_ver_doc('11.2.x - 11.3.x')
+        self.assertIsNone(evaluate_csaf(doc_x_range, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='11.3.9')]))
+        self.assertIsNotNone(evaluate_csaf(doc_x_range, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='11.4.0')]))
+
+        # Unbounded 'and later', inverted ranges, and unknown suffixes MUST remain conservative (Inbox)
+        for unsafe in ('11.4.1 HF8 and later', '11.5.0, all', '12.0.0 - 11.0.0', '17.1.3.6-ENG'):
+            doc = make_ver_doc(unsafe)
+            self.assertIsNone(evaluate_csaf(doc, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='17.1.3.6')]), unsafe)
+
 
 if __name__ == '__main__':
     unittest.main()

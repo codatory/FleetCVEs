@@ -775,6 +775,62 @@ class CsafTest(unittest.TestCase):
             db.execute("UPDATE csaf_documents SET status='superseded' WHERE tracking_id='K000130024'")
         self.assertEqual(app.csaf_impacts_by_cve(['CVE-2022-3996']), {})
 
+    def test_csaf_details_sorts_affected_before_newer_not_affected_and_exposes_scores_and_severity(self):
+        provider = self.add_provider(name='F5')
+        with patch.object(app, 'request', return_value={'vulnerabilities': [{'cve': nvd_cve('CVE-2026-126714')}], 'totalResults': 1}):
+            app.sync_advisories()
+        doc_affected = {
+            'document': {
+                'tracking': {'id': 'K000164320', 'status': 'final', 'current_release_date': '2026-11-20T08:47:53Z'},
+                'title': 'PHP vulnerability CVE-2026-126714',
+                'publisher': {'name': 'F5, Inc.'},
+                'references': [{'url': 'https://my.f5.com/manage/s/article/K000164320'}],
+            },
+            'product_tree': {'full_product_names': [{
+                'product_id': 'BIP', 'name': 'BIG-IP 17.5.0 - 17.5.1',
+                'product_identification_helper': {'cpe': 'cpe:2.3:a:f5:big-ip:*:*:*:*:*:*:*:*'},
+            }]},
+            'vulnerabilities': [{
+                'cve': 'CVE-2026-126714',
+                'product_status': {'known_affected': ['BIP']},
+                'scores': [{
+                    'products': ['BIP'],
+                    'cvss_v3': {
+                        'version': '3.1', 'baseScore': 6.6, 'baseSeverity': 'MEDIUM',
+                        'vectorString': 'CVSS:3.1/AV:N/AC:H/PR:H/UI:N/S:U/C:H/I:H/A:H',
+                    },
+                }],
+            }],
+        }
+        doc_not_affected = {
+            'document': {
+                'tracking': {'id': 'K000164314', 'status': 'final', 'current_release_date': '2026-11-20T08:55:58Z'},
+                'title': 'Multiple PHP vulnerabilities',
+                'publisher': {'name': 'F5, Inc.'},
+            },
+            'product_tree': {'full_product_names': [{'product_id': 'ALL', 'name': 'BIG-IP All'}]},
+            'vulnerabilities': [{
+                'cve': 'CVE-2026-126714',
+                'product_status': {'known_not_affected': ['ALL']},
+            }],
+        }
+        app.ingest_csaf_document(doc_not_affected, provider, 'https://f5.test/K000164314.json')
+        app.ingest_csaf_document(doc_affected, provider, 'https://f5.test/K000164320.json')
+
+        details = app.csaf_details('CVE-2026-126714')
+        # Affected K000164320 must come first even though K000164314 has a newer release date.
+        self.assertEqual([d['tracking_id'] for d in details], ['K000164320', 'K000164314'])
+        self.assertFalse(details[0]['not_affected_only'])
+        self.assertTrue(details[1]['not_affected_only'])
+        self.assertEqual(details[0]['severity'], 'MEDIUM')
+        self.assertIsNone(details[1]['severity'])
+        self.assertEqual(details[0]['scores'][0]['base_score'], 6.6)
+        self.assertEqual(details[0]['scores'][0]['vector'], 'CVSS:3.1/AV:N/AC:H/PR:H/UI:N/S:U/C:H/I:H/A:H')
+
+        rows = app.advisories(search='CVE-2026-126714', state='all', scope='all')
+        self.assertEqual(rows[0]['csaf_severity'], 'MEDIUM')
+        self.assertEqual(rows[0]['csaf_url'], 'https://f5.test/K000164320.json')
+
 
 class CsafUnitTest(unittest.TestCase):
     def test_fetch_enforces_size_limit_and_retries_incomplete_read(self):
@@ -812,6 +868,18 @@ class CsafUnitTest(unittest.TestCase):
         self.assertEqual(csaf.document_severity(doc), 'CRITICAL')
         v2_doc = {'vulnerabilities': [{'scores': [{'cvss_v2': {'version': '2.0', 'baseScore': 7.5}}]}]}
         self.assertEqual(csaf.document_severity(v2_doc), 'HIGH')
+        per_cve_doc = {
+            'product_tree': {'full_product_names': [{'product_id': 'P1', 'name': 'BIG-IP'}]},
+            'vulnerabilities': [
+                {'cve': 'CVE-2026-0001', 'scores': [{'products': ['P1'], 'cvss_v3': {'version': '3.1', 'baseScore': 6.6, 'baseSeverity': 'MEDIUM', 'vectorString': 'CVSS:3.1/AV:N/AC:H/PR:H/UI:N/S:U/C:H/I:H/A:H'}}]},
+                {'cve': 'CVE-2026-0002', 'scores': [{'products': ['P1'], 'cvss_v3': {'version': '3.1', 'baseScore': 9.8, 'baseSeverity': 'CRITICAL'}}]},
+            ],
+        }
+        self.assertEqual(csaf.document_severity(per_cve_doc, cve_id='CVE-2026-0001'), 'MEDIUM')
+        scores = csaf.document_scores(per_cve_doc, cve_id='CVE-2026-0001')
+        self.assertEqual(len(scores), 1)
+        self.assertEqual(scores[0]['base_score'], 6.6)
+        self.assertEqual(scores[0]['products'], ['BIG-IP'])
 
     def test_cve_ids_extracts_csaf_2_0_id_objects(self):
         doc = {'vulnerabilities': [
