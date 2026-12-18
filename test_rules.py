@@ -150,6 +150,37 @@ class EvaluateTest(unittest.TestCase):
         self.assertIsNone(evaluate(advisory(match(cpe(version='*'), versionStartIncluding='13.1.0', versionEndIncluding='13.1..3.6')), [deployed]))
         self.assertIsNone(evaluate(advisory(match(cpe(version='*'), versionStartIncluding='18.1..0', versionEndIncluding='17.1.3')), [deployed]))
 
+    def test_hyphenated_versions_widen_to_minor_train_and_reject_ranges(self):
+        deployed = rule(20, 'deployed', minimum_version='17.1.3.1')
+        # F5 EHF build bound (CVE-2020-5913): 14.1.0 .. <14.1.2-0.89.37 -> widened to [14.1.0, 14.2).
+        ehf_range = advisory(match(cpe(version='*'), versionStartIncluding='14.1.0', versionEndExcluding='14.1.2-0.89.37'))
+        self.assertEqual(evaluate(ehf_range, [deployed])[0], [20])
+        self.assertEqual(evaluate(ehf_range, [rule(21, 'deployed', minimum_version='14.2.0')])[0], [21])
+        self.assertEqual(evaluate(ehf_range, [rule(22, 'deployed', minimum_version='14.0.9')])[0], [22])
+        self.assertEqual(evaluate(ehf_range, [rule(23, 'exclude', minimum_version='14.2.0')])[0], [23])
+        for same_minor in ('14.1.0', '14.1.2', '14.1.9'):
+            self.assertIsNone(evaluate(ehf_range, [rule(24, 'deployed', minimum_version=same_minor)]))
+        # Suffix-tagged ENG hotfix ranges and exact versions (CVE-2019-6675, CVE-2025-22846).
+        eng_range = advisory(match(cpe(version='*'), versionStartIncluding='15.1.0', versionEndExcluding='15.1.10.6.0.11.6-ENG'))
+        self.assertEqual(evaluate(eng_range, [deployed])[0], [20])
+        self.assertIsNone(evaluate(eng_range, [rule(25, 'deployed', minimum_version='15.1.10.7')]))
+        eng_exact = advisory(
+            match(cpe(version='14.1.0.3.0.79.6-eng_hotfix')),
+            match(cpe(version='*'), versionStartIncluding='15.0.1.0.33.11-eng_hotfix', versionEndIncluding='15.0.1.0.48.11-eng_hotfix'),
+        )
+        self.assertEqual(evaluate(eng_exact, [deployed])[0], [20])
+        self.assertIsNone(evaluate(eng_exact, [rule(26, 'deployed', minimum_version='14.1.9')]))
+        self.assertIsNone(evaluate(eng_exact, [rule(27, 'deployed', minimum_version='15.0.9')]))
+        # Range-like hyphenated strings (right side >= base) and inverted hyphenated ranges stay in Inbox.
+        for suspicious in (
+            advisory(match(cpe(version='14.1.0-18.0.0'))),
+            advisory(match(cpe(version='14.1.0-v18.0'))),
+            advisory(match(cpe(version='14.1.0-14.2.0'))),
+            advisory(match(cpe(version='14-18'))),
+            advisory(match(cpe(version='*'), versionStartIncluding='14.1.5-eng', versionEndIncluding='14.1.0')),
+        ):
+            self.assertIsNone(evaluate(suspicious, [deployed]))
+
     def test_deeply_nested_configurations_stay_inbox_without_recursion_error(self):
         node = {'operator': 'OR', 'cpeMatch': [match(cpe())]}
         for _ in range(120):

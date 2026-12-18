@@ -6,6 +6,8 @@ from typing import Any
 
 _NUMERIC = re.compile(r"[0-9]+(?:\.[0-9]+)*\Z")
 _DOUBLE_DOT = re.compile(r"([0-9]+(?:\.[0-9]+)*)\.\.[0-9]+(?:\.[0-9]+)*\.?\Z")
+_HYPHEN_VERSION = re.compile(r"([0-9]+\.[0-9]+(?:\.[0-9]+)*)-([A-Za-z0-9._+~-]+)\Z")
+_SUFFIX_LEAD_VERSION = re.compile(r"[vV]?([0-9]+(?:\.[0-9]+)*)")
 _MAX_DEPTH = 64
 _VALID_KINDS = ('exclude', 'baseline', 'deployed')
 
@@ -111,21 +113,98 @@ def _advisory_version(value: Any) -> tuple[int, ...] | None:
     return _version(cleaned)
 
 
-def _advisory_lower(value: Any, exclusive: bool) -> tuple[tuple[int, ...] | None, bool]:
-    """Parse a range lower bound, widening single double-dot typos (e.g. '13.1..3.5' -> >= 13.1)."""
+def _hyphen_bounds(value: Any) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]] | None:
+    """Widen a hyphenated version (e.g. '14.1.2-0.89.37') to ([major.minor, major.(minor+1)), base).
+
+    Rejects range-like strings where the suffix starts with a version >= base (e.g. '14.1.0-18.0.0').
+    """
+    if not isinstance(value, str):
+        return None
+    hit = _HYPHEN_VERSION.fullmatch(value.strip())
+    if not hit:
+        return None
+    base = _version(hit.group(1))
+    if base is None or len(base) < 2:
+        return None
+    suffix_lead = _SUFFIX_LEAD_VERSION.match(hit.group(2))
+    if suffix_lead:
+        lead = _version(suffix_lead.group(1))
+        if lead is None or _compare(lead, base) >= 0:
+            return None
+    return (base[0], base[1]), (base[0], base[1] + 1), base
+
+
+def _advisory_lower(value: Any, exclusive: bool) -> tuple[tuple[int, ...] | None, bool, tuple[int, ...] | None]:
+    """Parse a range lower bound, widening single double-dot typos or hyphenated versions downward."""
     parsed = _advisory_version(value)
     if parsed is not None:
-        return parsed, exclusive
+        return parsed, exclusive, parsed
     if isinstance(value, str):
         hit = _DOUBLE_DOT.fullmatch(value.strip())
         if hit:
-            return _version(hit.group(1)), False
-    return None, exclusive
+            prefix = _version(hit.group(1))
+            return prefix, False, prefix
+    hyphen = _hyphen_bounds(value)
+    if hyphen is not None:
+        lo, _, base = hyphen
+        return lo, False, base
+    return None, exclusive, None
+
+
+def _advisory_upper(value: Any, exclusive: bool) -> tuple[tuple[int, ...] | None, bool, tuple[int, ...] | None]:
+    """Parse a range upper bound, widening hyphenated versions upward to < major.(minor+1)."""
+    parsed = _advisory_version(value)
+    if parsed is not None:
+        return parsed, exclusive, parsed
+    hyphen = _hyphen_bounds(value)
+    if hyphen is not None:
+        _, hi, base = hyphen
+        return hi, True, base
+    return None, exclusive, None
 
 
 def _update_overlaps(exact: tuple[int, ...], target: tuple[int, ...]) -> bool:
     """Return True when a CPE update qualifier (e.g. :hf2, :sp9) could overlap target."""
     return _compare(exact, target) == 0 or (len(exact) < len(target) and target[:len(exact)] == exact)
+
+
+def _range_bounds(
+    match: dict[str, Any],
+    parts: list[str],
+) -> tuple[tuple[int, ...] | None, bool, tuple[int, ...] | None, bool, bool] | None:
+    """Return (lower, lower_exc, upper, upper_exc, has_update), or None if unparseable/inverted."""
+    start, start_exclusive = match.get('versionStartIncluding'), match.get('versionStartExcluding')
+    end, end_exclusive = match.get('versionEndIncluding'), match.get('versionEndExcluding')
+    if (start and start_exclusive) or (end and end_exclusive):
+        return None
+    if start or start_exclusive or end or end_exclusive:
+        raw_start = start or start_exclusive
+        raw_end = end or end_exclusive
+        lower, lower_exc, lower_raw = (
+            _advisory_lower(raw_start, bool(start_exclusive)) if raw_start else (None, False, None)
+        )
+        upper, upper_exc, upper_raw = (
+            _advisory_upper(raw_end, bool(end_exclusive)) if raw_end else (None, False, None)
+        )
+        if (raw_start and lower is None) or (raw_end and upper is None):
+            return None
+        if lower is not None and upper is not None:
+            cmp_bounds = _compare(lower, upper)
+            if cmp_bounds > 0 or (cmp_bounds == 0 and (lower_exc or upper_exc)):
+                return None
+            if lower_raw is not None and upper_raw is not None and _compare(lower_raw, upper_raw) > 0:
+                return None
+        return lower, lower_exc, upper, upper_exc, False
+    raw_exact = match.get('version') or parts[5]
+    exact = _advisory_version(raw_exact)
+    if exact is not None:
+        has_update = not match.get('version') and parts[6] not in ('*', '-')
+        return exact, False, exact, False, has_update
+    hyphen = _hyphen_bounds(raw_exact)
+    if hyphen is not None:
+        lo, hi, _ = hyphen
+        return lo, False, hi, True, False
+    return None
 
 
 def _compare(left, right):
@@ -145,93 +224,56 @@ def _baseline_covers(match, parts, rule):
     minimum = _version(rule.get('minimum_version', ''))
     if not branch_version or minimum is None or not _branch_contains(minimum, branch):
         return False
-    start, start_exclusive = match.get('versionStartIncluding'), match.get('versionStartExcluding')
-    end, end_exclusive = match.get('versionEndIncluding'), match.get('versionEndExcluding')
-    if (start and start_exclusive) or (end and end_exclusive):
+    parsed = _range_bounds(match, parts)
+    if parsed is None:
         return False
-    has_bounds = bool(start or start_exclusive or end or end_exclusive)
-    has_update = False
-    if has_bounds:
-        # Never fabricate a missing bound from parts[5]; e.g. >=17.6.0 with no upper bound is unbounded.
-        lower, _ = _advisory_lower(start or start_exclusive, bool(start_exclusive))
-        upper = _advisory_version(end or end_exclusive)
-    else:
-        has_update = not match.get('version') and parts[6] not in ('*', '-')
-        exact = _advisory_version(match.get('version') or parts[5])
-        lower = upper = exact
+    lower, _, upper, upper_exc, has_update = parsed
     # Without an explicit lower bound, an upper-only range may include older branches.
     if lower is None or upper is None or not _branch_contains(lower, branch) or not _branch_contains(upper, branch):
-        return False
-    if _compare(lower, upper) > 0:
         return False
     if has_update and _update_overlaps(upper, minimum):
         return False
     comparison = _compare(upper, minimum)
-    return comparison < 0 or (comparison == 0 and bool(end_exclusive))
+    return comparison < 0 or (comparison == 0 and upper_exc)
 
 
 def _older_covers(match, parts, rule):
     minimum = _version(rule.get('minimum_version'))
-    start, start_exclusive = match.get('versionStartIncluding'), match.get('versionStartExcluding')
-    end, end_exclusive = match.get('versionEndIncluding'), match.get('versionEndExcluding')
-    if minimum is None or (start and start_exclusive) or (end and end_exclusive):
+    if minimum is None:
         return False
-    has_bounds = bool(start or start_exclusive or end or end_exclusive)
-    has_update = False
-    if has_bounds:
-        lower, _ = (
-            _advisory_lower(start or start_exclusive, bool(start_exclusive))
-            if (start or start_exclusive) else (None, False)
-        )
-        upper = _advisory_version(end or end_exclusive)
-    else:
-        has_update = not match.get('version') and parts[6] not in ('*', '-')
-        lower = None
-        upper = _advisory_version(match.get('version') or parts[5])
-    if upper is None or ((start or start_exclusive) and lower is None) or (lower and _compare(lower, upper) > 0):
+    parsed = _range_bounds(match, parts)
+    if parsed is None:
+        return False
+    _, _, upper, upper_exc, has_update = parsed
+    if upper is None:
         return False
     if has_update and _update_overlaps(upper, minimum):
         return False
     comparison = _compare(upper, minimum)
-    return comparison < 0 or (comparison == 0 and bool(end_exclusive))
+    return comparison < 0 or (comparison == 0 and upper_exc)
+
 
 def _deployed_covers(match: dict[str, Any], parts: list[str], rule: dict[str, Any]) -> bool:
     """Return True only when every declared deployed version is provably outside the affected range."""
     deployed = parse_deployed_versions(rule.get('minimum_version'))
     if not deployed:
         return False
-    start, start_exclusive = match.get('versionStartIncluding'), match.get('versionStartExcluding')
-    end, end_exclusive = match.get('versionEndIncluding'), match.get('versionEndExcluding')
-    if (start and start_exclusive) or (end and end_exclusive):
+    parsed = _range_bounds(match, parts)
+    if parsed is None:
         return False
-    has_bounds = bool(start or start_exclusive or end or end_exclusive)
-    if has_bounds:
-        lower, lower_exclusive = (
-            _advisory_lower(start or start_exclusive, bool(start_exclusive))
-            if (start or start_exclusive) else (None, False)
+    lower, lower_exc, upper, upper_exc, has_update = parsed
+    if has_update and upper is not None:
+        return all(not _update_overlaps(upper, ver) for ver in deployed)
+    for ver in deployed:
+        below = lower is not None and (
+            _compare(ver, lower) < 0 or (_compare(ver, lower) == 0 and lower_exc)
         )
-        upper = _advisory_version(end or end_exclusive) if (end or end_exclusive) else None
-        if ((start or start_exclusive) and lower is None) or ((end or end_exclusive) and upper is None):
+        above = upper is not None and (
+            _compare(ver, upper) > 0 or (_compare(ver, upper) == 0 and upper_exc)
+        )
+        if not (below or above):
             return False
-        if lower is not None and upper is not None and _compare(lower, upper) > 0:
-            return False
-        for ver in deployed:
-            below = lower is not None and (
-                _compare(ver, lower) < 0 or (_compare(ver, lower) == 0 and lower_exclusive)
-            )
-            above = upper is not None and (
-                _compare(ver, upper) > 0 or (_compare(ver, upper) == 0 and bool(end_exclusive))
-            )
-            if not (below or above):
-                return False
-        return True
-    has_update = not match.get('version') and parts[6] not in ('*', '-')
-    exact = _advisory_version(match.get('version') or parts[5])
-    if exact is None:
-        return False
-    if has_update:
-        return all(not _update_overlaps(exact, ver) for ver in deployed)
-    return all(_compare(ver, exact) != 0 for ver in deployed)
+    return True
 
 
 def _matches_product(parts, rule):
