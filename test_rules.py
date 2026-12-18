@@ -112,8 +112,43 @@ class EvaluateTest(unittest.TestCase):
         with_update = advisory(match('cpe:2.3:a:acme:widget:17.6:sp9:*:*:*:*:*:*'))
         baseline = rule(1, 'baseline', branch='17.6', minimum_version='17.6.6')
         older = rule(2, 'exclude', minimum_version='17.6.6', reason='Older retired')
+        deployed = rule(3, 'deployed', minimum_version='17.6.6')
         self.assertIsNone(evaluate(with_update, [baseline]))
         self.assertIsNone(evaluate(with_update, [older]))
+        self.assertIsNone(evaluate(with_update, [deployed]))
+        # Same-prefix update (17.1.3:hf2 vs deployed 17.1.3.1 or 17.1.3) also stays conservative.
+        same_base = advisory(match('cpe:2.3:a:acme:widget:17.1.3:hf2:*:*:*:*:*:*'))
+        self.assertIsNone(evaluate(same_base, [rule(4, 'deployed', minimum_version='17.1.3.1')]))
+        self.assertIsNone(evaluate(same_base, [rule(5, 'deployed', minimum_version='17.1.3')]))
+        # Disjoint base version with hotfix qualifier (e.g. 11.1.0:hf2 vs 17.1.3.1) IS covered.
+        older_hf = advisory(match('cpe:2.3:a:acme:widget:11.1.0:hf2:*:*:*:*:*:*'))
+        res = evaluate(older_hf, [rule(6, 'deployed', minimum_version='17.1.3.1')])
+        self.assertIsNotNone(res)
+        self.assertEqual(res[0], [6])
+        self.assertIn('11.1.0 (hf2)', res[1])
+        self.assertEqual(evaluate(older_hf, [rule(7, 'exclude', minimum_version='17.1.3')])[0], [7])
+        self.assertEqual(evaluate(older_hf, [rule(8, 'baseline', branch='11.1', minimum_version='11.1.1')])[0], [8])
+
+    def test_advisory_version_trailing_dot_and_double_dot_lower_bound(self):
+        deployed = rule(10, 'deployed', minimum_version='17.1.3.1')
+        # Single stray trailing dot in NVD upper/lower/exact version (e.g. CVE-2020-5878: '15.0.1.1.').
+        trailing_dot = advisory(match(cpe(version='*'), versionStartIncluding='15.0.0', versionEndIncluding='15.0.1.1.'))
+        self.assertEqual(evaluate(trailing_dot, [deployed])[0], [10])
+        self.assertEqual(evaluate(trailing_dot, [rule(11, 'exclude', minimum_version='16.0.0')])[0], [11])
+        self.assertIsNone(evaluate(trailing_dot, [rule(12, 'deployed', minimum_version='15.0.1.1')]))
+        # Double trailing dots stay rejected.
+        self.assertIsNone(evaluate(advisory(match(cpe(version='*'), versionStartIncluding='15.0.0', versionEndIncluding='15.0.1.1..')), [deployed]))
+        # Single double-dot typo in lower bound (e.g. CVE-2021-23028: '13.1..3.5' .. '13.1.3.6'):
+        # widened conservatively to >= 13.1, so 17.1.3.1 and 12.0.0 are excluded while 13.1.0..13.1.3.6 stay Inbox.
+        double_dot = advisory(match(cpe(version='*'), versionStartIncluding='13.1..3.5', versionEndIncluding='13.1.3.6'))
+        self.assertEqual(evaluate(double_dot, [deployed])[0], [10])
+        self.assertEqual(evaluate(double_dot, [rule(13, 'deployed', minimum_version='12.0.0')])[0], [13])
+        self.assertEqual(evaluate(double_dot, [rule(14, 'baseline', branch='13.1', minimum_version='13.1.4')])[0], [14])
+        for inside in ('13.1', '13.1.0', '13.1.2', '13.1.3.5', '13.1.3.6'):
+            self.assertIsNone(evaluate(double_dot, [rule(15, 'deployed', minimum_version=inside)]))
+        # Double-dot in upper bound or inverted lower bound stays in Inbox.
+        self.assertIsNone(evaluate(advisory(match(cpe(version='*'), versionStartIncluding='13.1.0', versionEndIncluding='13.1..3.6')), [deployed]))
+        self.assertIsNone(evaluate(advisory(match(cpe(version='*'), versionStartIncluding='18.1..0', versionEndIncluding='17.1.3')), [deployed]))
 
     def test_deeply_nested_configurations_stay_inbox_without_recursion_error(self):
         node = {'operator': 'OR', 'cpeMatch': [match(cpe())]}

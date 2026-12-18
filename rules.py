@@ -5,6 +5,7 @@ import re
 from typing import Any
 
 _NUMERIC = re.compile(r"[0-9]+(?:\.[0-9]+)*\Z")
+_DOUBLE_DOT = re.compile(r"([0-9]+(?:\.[0-9]+)*)\.\.[0-9]+(?:\.[0-9]+)*\.?\Z")
 _MAX_DEPTH = 64
 _VALID_KINDS = ('exclude', 'baseline', 'deployed')
 
@@ -89,7 +90,7 @@ def _cpe_parts(criteria):
     return fields if len(fields) == 13 and fields[:2] == ['cpe', '2.3'] else None
 
 
-def _version(value):
+def _version(value: Any) -> tuple[int, ...] | None:
     if not isinstance(value, str) or not _NUMERIC.fullmatch(value):
         return None
     try:
@@ -98,6 +99,33 @@ def _version(value):
         # Python 3.11+ refuses int() on digit strings over 4300 chars; an
         # unparseable version must read as "not covered" so the advisory stays in the Inbox.
         return None
+
+
+def _advisory_version(value: Any) -> tuple[int, ...] | None:
+    """Parse an advisory version, tolerating a single stray trailing dot (e.g. '15.0.1.1.')."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if cleaned.endswith('.') and not cleaned.endswith('..'):
+        cleaned = cleaned[:-1]
+    return _version(cleaned)
+
+
+def _advisory_lower(value: Any, exclusive: bool) -> tuple[tuple[int, ...] | None, bool]:
+    """Parse a range lower bound, widening single double-dot typos (e.g. '13.1..3.5' -> >= 13.1)."""
+    parsed = _advisory_version(value)
+    if parsed is not None:
+        return parsed, exclusive
+    if isinstance(value, str):
+        hit = _DOUBLE_DOT.fullmatch(value.strip())
+        if hit:
+            return _version(hit.group(1)), False
+    return None, exclusive
+
+
+def _update_overlaps(exact: tuple[int, ...], target: tuple[int, ...]) -> bool:
+    """Return True when a CPE update qualifier (e.g. :hf2, :sp9) could overlap target."""
+    return _compare(exact, target) == 0 or (len(exact) < len(target) and target[:len(exact)] == exact)
 
 
 def _compare(left, right):
@@ -122,19 +150,21 @@ def _baseline_covers(match, parts, rule):
     if (start and start_exclusive) or (end and end_exclusive):
         return False
     has_bounds = bool(start or start_exclusive or end or end_exclusive)
+    has_update = False
     if has_bounds:
         # Never fabricate a missing bound from parts[5]; e.g. >=17.6.0 with no upper bound is unbounded.
-        lower = _version(start or start_exclusive)
-        upper = _version(end or end_exclusive)
+        lower, _ = _advisory_lower(start or start_exclusive, bool(start_exclusive))
+        upper = _advisory_version(end or end_exclusive)
     else:
-        if not match.get('version') and parts[6] not in ('*', '-'):
-            return False
-        exact = _version(match.get('version') or parts[5])
+        has_update = not match.get('version') and parts[6] not in ('*', '-')
+        exact = _advisory_version(match.get('version') or parts[5])
         lower = upper = exact
     # Without an explicit lower bound, an upper-only range may include older branches.
     if lower is None or upper is None or not _branch_contains(lower, branch) or not _branch_contains(upper, branch):
         return False
     if _compare(lower, upper) > 0:
+        return False
+    if has_update and _update_overlaps(upper, minimum):
         return False
     comparison = _compare(upper, minimum)
     return comparison < 0 or (comparison == 0 and bool(end_exclusive))
@@ -147,15 +177,20 @@ def _older_covers(match, parts, rule):
     if minimum is None or (start and start_exclusive) or (end and end_exclusive):
         return False
     has_bounds = bool(start or start_exclusive or end or end_exclusive)
+    has_update = False
     if has_bounds:
-        lower = _version(start or start_exclusive) if (start or start_exclusive) else None
-        upper = _version(end or end_exclusive)
+        lower, _ = (
+            _advisory_lower(start or start_exclusive, bool(start_exclusive))
+            if (start or start_exclusive) else (None, False)
+        )
+        upper = _advisory_version(end or end_exclusive)
     else:
-        if not match.get('version') and parts[6] not in ('*', '-'):
-            return False
+        has_update = not match.get('version') and parts[6] not in ('*', '-')
         lower = None
-        upper = _version(match.get('version') or parts[5])
+        upper = _advisory_version(match.get('version') or parts[5])
     if upper is None or ((start or start_exclusive) and lower is None) or (lower and _compare(lower, upper) > 0):
+        return False
+    if has_update and _update_overlaps(upper, minimum):
         return False
     comparison = _compare(upper, minimum)
     return comparison < 0 or (comparison == 0 and bool(end_exclusive))
@@ -171,15 +206,18 @@ def _deployed_covers(match: dict[str, Any], parts: list[str], rule: dict[str, An
         return False
     has_bounds = bool(start or start_exclusive or end or end_exclusive)
     if has_bounds:
-        lower = _version(start or start_exclusive) if (start or start_exclusive) else None
-        upper = _version(end or end_exclusive) if (end or end_exclusive) else None
+        lower, lower_exclusive = (
+            _advisory_lower(start or start_exclusive, bool(start_exclusive))
+            if (start or start_exclusive) else (None, False)
+        )
+        upper = _advisory_version(end or end_exclusive) if (end or end_exclusive) else None
         if ((start or start_exclusive) and lower is None) or ((end or end_exclusive) and upper is None):
             return False
         if lower is not None and upper is not None and _compare(lower, upper) > 0:
             return False
         for ver in deployed:
             below = lower is not None and (
-                _compare(ver, lower) < 0 or (_compare(ver, lower) == 0 and bool(start_exclusive))
+                _compare(ver, lower) < 0 or (_compare(ver, lower) == 0 and lower_exclusive)
             )
             above = upper is not None and (
                 _compare(ver, upper) > 0 or (_compare(ver, upper) == 0 and bool(end_exclusive))
@@ -187,11 +225,12 @@ def _deployed_covers(match: dict[str, Any], parts: list[str], rule: dict[str, An
             if not (below or above):
                 return False
         return True
-    if not match.get('version') and parts[6] not in ('*', '-'):
-        return False
-    exact = _version(match.get('version') or parts[5])
+    has_update = not match.get('version') and parts[6] not in ('*', '-')
+    exact = _advisory_version(match.get('version') or parts[5])
     if exact is None:
         return False
+    if has_update:
+        return all(not _update_overlaps(exact, ver) for ver in deployed)
     return all(_compare(ver, exact) != 0 for ver in deployed)
 
 
@@ -243,6 +282,8 @@ def _affected_range(match, parts):
         lower = ('>' if match.get('versionStartExcluding') else '≥') + (start or '') if start else 'branch start'
         upper = ('<' if match.get('versionEndExcluding') else '≤') + (end or '') if end else 'unbounded'
         return f'{lower} through {upper}'
+    if parts[6] not in ('*', '-'):
+        return f'version {parts[5]} ({parts[6]})'
     return f'version {parts[5]}'
 
 
@@ -486,7 +527,7 @@ def _csaf_vuln_remediation_fixes(vulnerability):
         if not referenced:
             continue
         raw_fixed = remediation.get('fixedVersion') or remediation.get('fixedBuild')
-        parsed = _version(raw_fixed) if isinstance(raw_fixed, str) else None
+        parsed = _advisory_version(raw_fixed) if isinstance(raw_fixed, str) else None
         for ident in referenced:
             fixes.setdefault(ident, set()).add(parsed)
     return fixes
