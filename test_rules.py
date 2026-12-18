@@ -160,6 +160,47 @@ class EvaluateTest(unittest.TestCase):
         self.assertEqual(uncovered_products(cve, [f5_rule]), ['f5/big-ip_ltm', 'redhat/enterprise_linux'])
         self.assertIsNone(uncovered_products(advisory(covered_m, negate=True), [f5_rule], {'f5'}))
 
+    def test_deployed_version_rule_covers_multi_branch_rollups_and_stays_conservative(self):
+        deployed_rule = rule(
+            10, 'deployed', vendor='f5',
+            product='big-ip_local_traffic_manager\nbig-ip_global_traffic_manager',
+            minimum_version='17.1.3.1',
+        )
+        # Multi-branch F5 rollup where 17.1.3.1 is outside every affected range.
+        patched_rollup = advisory(
+            match(cpe(vendor='f5', product='big-ip_local_traffic_manager', version='*'), versionStartIncluding='16.1.0', versionEndIncluding='16.1.6'),
+            match(cpe(vendor='f5', product='big-ip_local_traffic_manager', version='*'), versionStartIncluding='17.1.0', versionEndIncluding='17.1.3'),
+            match(cpe(vendor='f5', product='big-ip_local_traffic_manager', version='*'), versionStartIncluding='17.5.0', versionEndIncluding='17.5.1'),
+            match(cpe(vendor='f5', product='big-ip_global_traffic_manager', version='21.0.0')),
+        )
+        result = evaluate(patched_rollup, [deployed_rule])
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0], [10])
+        self.assertIn('deployed version(s) 17.1.3.1', result[1])
+        # If 17.1.3.1 IS inside any range, or range is unbounded/wildcard/non-numeric, stay in Inbox.
+        for vulnerable in (
+            advisory(match(cpe(vendor='f5', product='big-ip_local_traffic_manager', version='*'), versionStartIncluding='17.1.0', versionEndIncluding='17.1.3.1')),
+            advisory(match(cpe(vendor='f5', product='big-ip_local_traffic_manager', version='*'), versionEndIncluding='17.1.3.1')),
+            advisory(match(cpe(vendor='f5', product='big-ip_local_traffic_manager', version='*'), versionStartIncluding='17.1.0')),
+            advisory(match(cpe(vendor='f5', product='big-ip_local_traffic_manager', version='*'))),
+            advisory(match(cpe(vendor='f5', product='big-ip_local_traffic_manager', version='r34'))),
+        ):
+            self.assertIsNone(evaluate(vulnerable, [deployed_rule]))
+        # Multiple deployed versions: stays in Inbox if EITHER version is affected.
+        two_trains = rule(11, 'deployed', vendor='f5', product='big-ip_local_traffic_manager', minimum_version='17.1.3.1, 17.5.1')
+        self.assertIsNone(evaluate(patched_rollup, [two_trains]))
+
+    def test_glob_product_patterns_match_family_and_reject_bare_wildcard(self):
+        glob_rule = rule(12, 'exclude', vendor='f5', product='nginx*\nnjs', reason='Not used')
+        cve = advisory(
+            match(cpe(vendor='f5', product='nginx_plus')),
+            match(cpe(vendor='f5', product='nginx_ingress_controller')),
+            match(cpe(vendor='f5', product='njs')),
+        )
+        self.assertEqual(evaluate(cve, [glob_rule])[0], [12])
+        bare_star = rule(13, 'exclude', vendor='f5', product='*', reason='Too broad')
+        self.assertIsNone(evaluate(cve, [bare_star]))
+
 
 class EvaluateCsafTest(unittest.TestCase):
     def _doc(self, vulnerabilities, product_tree=None):

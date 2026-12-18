@@ -77,10 +77,26 @@ class WebApiTest(unittest.TestCase):
         self.assertEqual(self.client.delete('/api/coverage/acme').status_code, 200)
 
         created = self.client.post('/api/rules', json={
-            'kind': 'exclude', 'vendor': 'acme', 'product': 'router', 'reason': 'Not deployed',
+            'name': 'Core routers', 'kind': 'exclude', 'vendor': 'acme', 'product': 'router', 'reason': 'Not deployed',
         })
         self.assertEqual(created.status_code, 201)
         rule_id = created.json()['id']
+        self.assertEqual(
+            self.client.put(f'/api/rules/{rule_id}', json={
+                'name': 'Core', 'kind': 'deployed', 'vendor': 'acme', 'product': 'router', 'minimum_version': '17.1.3.1',
+            }).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post(f'/api/rules/{rule_id}/products', json={'products': ['switch']}).json(),
+            {'products': ['router', 'switch']},
+        )
+        self.assertEqual(self.client.put('/api/rules/999', json={'kind': 'deployed', 'vendor': 'acme', 'product': 'router', 'minimum_version': '1.0'}).status_code, 404)
+        self.assertEqual(self.client.post('/api/rules/999/products', json={'products': ['switch']}).status_code, 404)
+        self._seed(_nvd_cve())
+        catalog = self.client.get('/api/vendors/acme/products').json()
+        self.assertEqual(catalog[0]['product'], 'router')
+        self.assertEqual(catalog[0]['matching_rules'][0]['name'], 'Core')
         self.assertEqual(self.client.put(f'/api/rules/{rule_id}/enabled', json={'enabled': False}).status_code, 200)
         self.assertEqual(self.client.delete(f'/api/rules/{rule_id}').status_code, 200)
         self.assertEqual(self.client.delete(f'/api/rules/{rule_id}').status_code, 404)
@@ -163,6 +179,16 @@ class WebApiTest(unittest.TestCase):
             'Uncovered: f5 / a, f5 / b, f5 / c, f5 / d +1 more',
         )
         self.assertEqual(web.uncovered_summary(None), 'Applicability could not be safely auto-resolved.')
+        # Glob exclusion hides matching products in both available_rule_products and has_unexcluded_product.
+        glob_rules = [{'kind': 'exclude', 'vendor': 'f5', 'product': 'nginx*', 'minimum_version': None, 'enabled': 1}]
+        self.assertEqual(web.available_rule_products([{'vendor': 'f5', 'product': 'nginx_plus'}, {'vendor': 'f5', 'product': 'f5os'}], glob_rules),
+                         [{'vendor': 'f5', 'product': 'f5os'}])
+        self.assertFalse(web.has_unexcluded_product('f5/nginx_plus, f5/nginx_agent', glob_rules))
+        self.assertTrue(web.has_unexcluded_product('f5/nginx_plus, f5/f5os', glob_rules))
+        self.assertEqual(
+            web.rule_summary({'name': 'BIG-IP', 'kind': 'deployed', 'vendor': 'f5', 'product': 'a\nb', 'minimum_version': '17.1.3.1', 'reason': ''}),
+            'BIG-IP · Deployed version(s) 17.1.3.1 · f5 · 2 patterns',
+        )
 
 
 if __name__ == '__main__':

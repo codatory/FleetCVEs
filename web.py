@@ -61,12 +61,17 @@ class Coverage(BaseModel):
 
 
 class Rule(BaseModel):
+    name: str = ''
     kind: str
     vendor: str
-    product: str
+    product: str | list[str]
     branch: str = ''
     minimum_version: str = ''
     reason: str = ''
+
+
+class RuleProducts(BaseModel):
+    products: list[str]
 
 
 class Notes(BaseModel):
@@ -148,7 +153,23 @@ def api_rules():
 
 @app.post('/api/rules', status_code=201)
 def api_add_rule(data: Rule):
-    return {'id': apply(store.add_rule, data.kind, data.vendor, data.product, data.branch, data.minimum_version, data.reason)}
+    return {'id': apply(store.add_rule, data.kind, data.vendor, data.product, data.branch, data.minimum_version, data.reason, data.name)}
+
+
+@app.put('/api/rules/{rule_id}')
+def api_update_rule(rule_id: int, data: Rule):
+    apply(store.update_rule, rule_id, data.kind, data.vendor, data.product, data.branch, data.minimum_version, data.reason, data.name)
+    return {'ok': True}
+
+
+@app.post('/api/rules/{rule_id}/products')
+def api_add_rule_products(rule_id: int, data: RuleProducts):
+    return {'products': apply(store.add_products_to_rule, rule_id, data.products)}
+
+
+@app.get('/api/vendors/{vendor:path}/products')
+def api_vendor_products(vendor: str):
+    return store.vendor_products(vendor)
 
 
 @app.put('/api/rules/{rule_id}/enabled')
@@ -289,30 +310,45 @@ def product_summary(products):
     return first + (f' +{len(pairs) - 1} more' if len(pairs) > 1 else '')
 
 
+def _not_deployed_rules(rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [rule for rule in rules if rule.get('enabled', True) and rule.get('kind') == 'exclude' and not rule.get('minimum_version')]
+
+
 def excluded_product_keys(rules: list[dict[str, Any]]) -> set[tuple[str, str]]:
-    """Case-insensitive (vendor, product) pairs covered by an enabled 'not deployed' exclusion rule."""
+    """Case-insensitive exact (vendor, product) pairs covered by an enabled 'not deployed' exclusion rule."""
     return {
-        (str(rule['vendor']).casefold(), str(rule['product']).casefold())
-        for rule in rules
-        if rule.get('enabled', True) and rule.get('kind') == 'exclude' and not rule.get('minimum_version')
+        (str(rule['vendor']).casefold(), pattern.casefold())
+        for rule in _not_deployed_rules(rules)
+        for pattern in rules_engine.product_patterns(rule.get('product'))
+        if '*' not in pattern and '?' not in pattern
     }
 
 
 def available_rule_products(pairs: list[dict[str, Any]], rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Filter out vendor/product pairs already marked as not deployed."""
-    excluded = excluded_product_keys(rules)
-    return [pair for pair in pairs if (str(pair['vendor']).casefold(), str(pair['product']).casefold()) not in excluded]
+    """Filter out vendor/product pairs already marked as not deployed (supporting multi-product and glob rules)."""
+    not_deployed = _not_deployed_rules(rules)
+    return [
+        pair for pair in pairs
+        if not any(rules_engine.product_matches_rule(str(pair['vendor']), str(pair['product']), rule) for rule in not_deployed)
+    ]
 
 
-def has_unexcluded_product(products_text: str | None, excluded: set[tuple[str, str]]) -> bool:
+def has_unexcluded_product(
+    products_text: str | None,
+    excluded: set[tuple[str, str]] | list[dict[str, Any]],
+) -> bool:
     """Return True when at least one display vendor/product pair is not already marked not deployed."""
     if not products_text:
         return False
+    not_deployed = _not_deployed_rules(excluded) if isinstance(excluded, list) else None
     for entry in products_text.split(', '):
         if '/' not in entry:
             return True
         vendor_name, product_name = entry.split('/', 1)
-        if (vendor_name.casefold(), product_name.casefold()) not in excluded:
+        if not_deployed is not None:
+            if not any(rules_engine.product_matches_rule(vendor_name, product_name, rule) for rule in not_deployed):
+                return True
+        elif (vendor_name.casefold(), product_name.casefold()) not in excluded:
             return True
     return False
 
@@ -326,13 +362,35 @@ def uncovered_summary(uncovered: list[str] | None, limit: int = 4) -> str:
     return 'Uncovered: ' + ', '.join(shown) + suffix
 
 
-def rule_summary(rule):
-    product = f"{rule['vendor']} / {rule['product']}"
+def rule_short_label(rule: dict[str, Any]) -> str:
+    """Short label for dropdowns and product badges."""
+    name = (rule.get('name') or '').strip()
+    patterns = rules_engine.product_patterns(rule.get('product'))
+    base = name or (patterns[0] if len(patterns) == 1 else f"{rule['vendor']} ({len(patterns)} patterns)")
+    if rule['kind'] == 'deployed':
+        return f"{base} (Deployed {rule.get('minimum_version')})"
+    if rule['kind'] == 'baseline':
+        return f"{base} (≥ {rule.get('minimum_version')})"
+    if rule.get('minimum_version'):
+        return f"{base} (< {rule.get('minimum_version')} retired)"
+    return f'{base} (Not deployed)'
+
+
+def rule_summary(rule: dict[str, Any]) -> str:
+    patterns = rules_engine.product_patterns(rule.get('product'))
+    if len(patterns) == 1:
+        target = f"{rule['vendor']} / {patterns[0]}"
+    else:
+        target = f"{rule['vendor']} · {len(patterns)} patterns"
+    prefix = f"{rule['name'].strip()} · " if (rule.get('name') or '').strip() else ''
+    if rule['kind'] == 'deployed':
+        tail = f" · {rule['reason']}" if (rule.get('reason') or '').strip() else ''
+        return f"{prefix}Deployed version(s) {rule['minimum_version']} · {target}{tail}"
     if rule['kind'] == 'exclude':
         if rule.get('minimum_version'):
-            return f"Versions below {rule['minimum_version']} not deployed · {product} · {rule['reason']}"
-        return f"Product not deployed · {product} · {rule['reason']}"
-    return f"Minimum deployed version · {product} · branch {rule['branch']} · ≥ {rule['minimum_version']}"
+            return f"{prefix}Versions below {rule['minimum_version']} not deployed · {target} · {rule['reason']}"
+        return f"{prefix}Product not deployed · {target} · {rule['reason']}"
+    return f"{prefix}Minimum deployed version · {target} · branch {rule['branch']} · ≥ {rule['minimum_version']}"
 
 
 def change(action, refresh):
@@ -470,6 +528,7 @@ def index():
         inbox_tab = ui.tab('Inbox')
         archive_tab = ui.tab('History')
         coverage_tab = ui.tab('Coverage')
+        products_tab = ui.tab('Products')
         rules_tab = ui.tab('Rules')
         sources_tab = ui.tab('Sources')
     with ui.tab_panels(tabs, value=inbox_tab).classes('w-full max-w-5xl mx-auto'):
@@ -496,31 +555,189 @@ def index():
                         ui.button('Remove', on_click=lambda _, v=vendor: change(lambda: store.remove_coverage(v), refresh_coverage_views)).props('flat dense color=negative')
             show_coverage()
 
-        with ui.tab_panel(rules_tab):
-            ui.label('Triage rules').classes('text-lg font-semibold')
-            ui.label('Rules auto-file only advisories proven irrelevant. Baselines cover only their branch; choose “Older versions not deployed” to explicitly exclude every numeric version below a cutoff across branches. An advisory stays in Inbox if any affected version or product remains uncovered.').classes('text-sm text-gray-600')
+        def open_rule_dialog(
+            existing: dict[str, Any] | None = None,
+            initial_vendor: str = '',
+            initial_products: str = '',
+            initial_kind: str = 'exclude',
+        ) -> None:
+            editing = existing is not None
+            default_kind = initial_kind
+            if existing is not None:
+                default_kind = 'older' if existing['kind'] == 'exclude' and existing.get('minimum_version') else existing['kind']
+            with ui.dialog() as dialog, ui.card().classes('w-full max-w-xl'):
+                ui.label('Edit rule' if editing else 'Create triage rule').classes('text-lg font-semibold')
+                rname = ui.input('Friendly name (optional, e.g. BIG-IP)', value=(existing.get('name') or '') if existing else '').classes('w-full')
+                kind = ui.select(
+                    {
+                        'exclude': 'Product not deployed',
+                        'deployed': 'Deployed version(s)',
+                        'baseline': 'Minimum deployed version (single branch)',
+                        'older': 'Older versions not deployed',
+                    },
+                    value=default_kind,
+                    label='Rule type',
+                ).classes('w-full')
+                rvendor = ui.input('NVD vendor', value=existing['vendor'] if existing else initial_vendor).classes('w-full')
+                rproduct = ui.textarea(
+                    'Products or glob patterns (one per line, e.g. nginx* or big-ip_local_traffic_manager)',
+                    value=existing['product'] if existing else initial_products,
+                ).props('rows=4').classes('w-full font-mono text-xs')
+                preview_label = ui.label('').classes('text-xs text-gray-600')
 
-            with ui.expansion('Add rule manually').classes('w-full'):
-                with ui.row().classes('items-end gap-2 flex-wrap'):
-                    kind = ui.select({'exclude': 'Product not deployed', 'baseline': 'Minimum deployed version', 'older': 'Older versions not deployed'}, value='exclude', label='Rule type').classes('w-56')
-                    rvendor = ui.input('NVD vendor').classes('w-40')
-                    rproduct = ui.input('NVD product').classes('w-40')
-                    branch = ui.input('Numeric branch (e.g. 17.6)').classes('w-48')
-                    minimum = ui.input('Version cutoff').classes('w-48')
-                    branch.set_visibility(False)
-                    minimum.set_visibility(False)
-                    kind.on_value_change(lambda e: (branch.set_visibility(e.value == 'baseline'), minimum.set_visibility(e.value in ('baseline', 'older'))))
-                    reason = ui.input('Reason (required if not deployed)').classes('w-56')
-                    def add_rule():
-                        change(lambda: store.add_rule(kind.value, rvendor.value or '', rproduct.value or '',
-                                                      (branch.value or '') if kind.value == 'baseline' else '',
-                                                      (minimum.value or '') if kind.value in ('baseline', 'older') else '', reason.value or ''),
-                               refresh_rule_views)
-                    ui.button('Add rule', on_click=add_rule)
+                def update_preview() -> None:
+                    matched = store.preview_rule_products(rvendor.value or '', rproduct.value or '')
+                    if not (rvendor.value or '').strip() or not (rproduct.value or '').strip():
+                        preview_label.text = ''
+                    elif not matched:
+                        preview_label.text = 'Matches 0 known products currently in DB (will still match future CVEs).'
+                    else:
+                        sample = ', '.join(matched[:6]) + (f' +{len(matched) - 6} more' if len(matched) > 6 else '')
+                        preview_label.text = f"Matches {len(matched)} known {'product' if len(matched) == 1 else 'products'}: {sample}"
+
+                rvendor.on_value_change(lambda _: update_preview())
+                rproduct.on_value_change(lambda _: update_preview())
+                branch = ui.input('Numeric branch (e.g. 17.6)', value=(existing.get('branch') or '') if existing else '').classes('w-full')
+                minimum = ui.input('Version(s)', value=(existing.get('minimum_version') or '') if existing else '').classes('w-full')
+                hint = ui.label('').classes('text-xs text-gray-600')
+                reason = ui.input('Reason (required for not deployed / older)', value=(existing.get('reason') or '') if existing else '').classes('w-full')
+
+                def sync_visibility(selected_kind: str) -> None:
+                    branch.set_visibility(selected_kind == 'baseline')
+                    minimum.set_visibility(selected_kind in ('deployed', 'baseline', 'older'))
+                    if selected_kind == 'deployed':
+                        minimum.props('label="Deployed version(s) (comma-separated, e.g. 17.1.3.1)"')
+                        hint.text = 'Auto-files any numeric affected range that does not contain any of your declared deployed versions.'
+                    elif selected_kind == 'baseline':
+                        minimum.props('label="Minimum deployed version (e.g. 17.6.6)"')
+                        hint.text = 'Covers only affected ranges strictly below this version on the specified branch.'
+                    elif selected_kind == 'older':
+                        minimum.props('label="Version cutoff (e.g. 17.1.3)"')
+                        hint.text = 'Excludes every numeric version strictly below the cutoff across all branches.'
+                    else:
+                        hint.text = 'Excludes matching products regardless of version.'
+
+                kind.on_value_change(lambda e: sync_visibility(e.value))
+                sync_visibility(default_kind)
+                update_preview()
+
+                def save() -> None:
+                    selected_kind = kind.value
+                    b_val = (branch.value or '') if selected_kind == 'baseline' else ''
+                    m_val = (minimum.value or '') if selected_kind in ('deployed', 'baseline', 'older') else ''
+                    if existing is not None:
+                        ok = change(
+                            lambda: store.update_rule(
+                                existing['id'], selected_kind, rvendor.value or '', rproduct.value or '',
+                                b_val, m_val, reason.value or '', rname.value or '',
+                            ),
+                            refresh_rule_views,
+                        )
+                    else:
+                        ok = change(
+                            lambda: store.add_rule(
+                                selected_kind, rvendor.value or '', rproduct.value or '',
+                                b_val, m_val, reason.value or '', rname.value or '',
+                            ),
+                            refresh_rule_views,
+                        )
+                    if ok:
+                        dialog.close()
+                        ui.notify('Rule updated' if editing else 'Rule saved')
+
+                with ui.row():
+                    ui.button('Save changes' if editing else 'Create rule', on_click=save)
+                    ui.button('Cancel', on_click=dialog.close).props('flat')
+            dialog.open()
+
+        with ui.tab_panel(products_tab):
+            ui.label('Vendor product catalog').classes('text-lg font-semibold')
+            ui.label('Known CPE products seen in the database for a vendor. Select products to bulk-assign them to an existing rule or create a new grouped rule.').classes('text-sm text-gray-600')
+            selected_products: set[str] = set()
+            with ui.row().classes('items-end gap-2 flex-wrap'):
+                prod_vendor = ui.input('Vendor', value=(store.coverage()[0]['vendor'] if store.coverage() else '')).props('placeholder="e.g. f5"').classes('w-44')
+                prod_search = ui.input('Filter products').props('clearable').classes('w-56')
+                prod_status = ui.select({'all': 'All products', 'unclassified': 'Unclassified only', 'covered': 'Covered by rules'}, value='all', label='Status').classes('w-44')
+                ui.button('Load', on_click=lambda: (selected_products.clear(), show_products.refresh())).props('outline dense')
+
+            @ui.refreshable
+            def show_products():
+                vname = (prod_vendor.value or '').strip()
+                if not vname:
+                    ui.label('Enter a vendor above (or add one in Coverage) to browse its known products.').classes('text-sm text-gray-600')
+                    return
+                all_items = store.vendor_products(vname)
+                needle = (prod_search.value or '').strip().casefold()
+                filtered = [
+                    item for item in all_items
+                    if (not needle or needle in item['product'].casefold())
+                    and (
+                        prod_status.value == 'all'
+                        or (prod_status.value == 'unclassified' and not item['matching_rules'])
+                        or (prod_status.value == 'covered' and bool(item['matching_rules']))
+                    )
+                ]
+                vendor_rules = [r for r in store.rules_list() if r['vendor'].casefold() == vname.casefold()]
+                with ui.row().classes('w-full items-center gap-2 flex-wrap py-2 border-b'):
+                    ui.label(f"{len(filtered)} of {len(all_items)} products · {len(selected_products)} selected").classes('text-sm font-medium')
+                    ui.button('Select visible', on_click=lambda: (selected_products.update(i['product'] for i in filtered), show_products.refresh())).props('flat dense')
+                    ui.button('Clear', on_click=lambda: (selected_products.clear(), show_products.refresh())).props('flat dense')
+                    ui.space()
+                    if vendor_rules:
+                        target_rule = ui.select({r['id']: f"#{r['id']} · {rule_short_label(r)}" for r in vendor_rules}, value=vendor_rules[0]['id'], label='Existing rule').classes('w-72')
+
+                        def add_selected_to_rule() -> None:
+                            if not selected_products or target_rule.value is None:
+                                ui.notify('Select at least one product first.', type='warning')
+                                return
+                            if change(lambda: store.add_products_to_rule(target_rule.value, sorted(selected_products)), refresh_rule_views):
+                                count = len(selected_products)
+                                selected_products.clear()
+                                show_products.refresh()
+                                ui.notify(f"Added {count} {'product' if count == 1 else 'products'} to rule #{target_rule.value}")
+
+                        ui.button('Add selected to rule', on_click=add_selected_to_rule).props('outline dense')
+                    ui.button(
+                        'New rule from selected',
+                        on_click=lambda: open_rule_dialog(initial_vendor=vname, initial_products='\n'.join(sorted(selected_products))) if selected_products else ui.notify('Select at least one product first.', type='warning'),
+                    ).props('dense')
+                if not filtered:
+                    ui.label('No matching products found for this vendor.').classes('text-sm text-gray-600')
+                    return
+                for item in filtered[:250]:
+                    prod_name = item['product']
+                    with ui.row().classes('w-full items-center gap-3 border-b py-1 flex-wrap'):
+                        def toggle_prod(e, p=prod_name):
+                            if e.value:
+                                selected_products.add(p)
+                            else:
+                                selected_products.discard(p)
+                        ui.checkbox(value=prod_name in selected_products, on_change=toggle_prod).props('dense')
+                        ui.label(prod_name).classes('font-mono text-xs flex-1 min-w-52')
+                        ui.label(f"{item['cve_count']:,} CVEs · {item['inbox_count']:,} inbox").classes('text-xs text-gray-600')
+                        if item['matching_rules']:
+                            for mr in item['matching_rules'][:3]:
+                                ui.badge(rule_short_label(mr), color='primary' if mr['enabled'] else 'grey').props('outline')
+                        else:
+                            ui.badge('Unclassified', color='orange').props('outline')
+                if len(filtered) > 250:
+                    ui.label(f'Showing first 250 of {len(filtered)} matching products; refine the filter above to see more.').classes('text-xs text-gray-500')
+
+            prod_vendor.on('keydown.enter', lambda: (selected_products.clear(), show_products.refresh()))
+            prod_search.on('keydown.enter', lambda: show_products.refresh())
+            prod_status.on_value_change(lambda _: show_products.refresh())
+            show_products()
+
+        with ui.tab_panel(rules_tab):
+            with ui.row().classes('w-full items-center justify-between gap-2 flex-wrap'):
+                with ui.column().classes('gap-0'):
+                    ui.label('Triage rules').classes('text-lg font-semibold')
+                    ui.label('Rules support multiple products, glob patterns (e.g. nginx*), in-place editing, and Deployed version(s) matching. Unknown products always stay in the Inbox.').classes('text-sm text-gray-600')
+                ui.button('Add rule', on_click=lambda: open_rule_dialog()).props('dense')
 
             def confirm_delete(rule):
                 with ui.dialog() as dialog, ui.card():
-                    ui.label(f"Delete rule for {rule['vendor']} / {rule['product']}?").classes('font-semibold')
+                    ui.label(f"Delete rule #{rule['id']} ({rule_short_label(rule)})?").classes('font-semibold')
                     ui.label('Its automatically filed advisories will be re-evaluated.').classes('text-sm')
                     with ui.row():
                         ui.button('Delete rule', on_click=lambda: (change(lambda: store.delete_rule(rule['id']), refresh_rule_views), dialog.close())).props('color=negative')
@@ -534,13 +751,19 @@ def index():
                 filed = store.advisory_count(state='auto_archived')
                 ui.label(f"{active} active {'rule' if active == 1 else 'rules'} · {filed:,} {'advisory' if filed == 1 else 'advisories'} auto-filed").classes('text-sm text-gray-600')
                 if not rules:
-                    ui.label('No rules yet. Create one from an advisory or add one manually.').classes('text-sm text-gray-600')
+                    ui.label('No rules yet. Create one from an advisory, the Products tab, or Add rule above.').classes('text-sm text-gray-600')
                 for rule in rules:
+                    patterns = rule.get('patterns') or rules_engine.product_patterns(rule['product'])
+                    pattern_preview = ', '.join(patterns[:5]) + (f' +{len(patterns) - 5} more' if len(patterns) > 5 else '')
+                    matched_prods = rule.get('matched_product_count', len(patterns))
                     with ui.row().classes('w-full items-center gap-3 border-b py-3 flex-wrap'):
                         with ui.column().classes('flex-1 min-w-52 gap-1'):
-                            ui.label(rule_summary(rule)).classes('font-medium')
+                            ui.label(f"#{rule['id']} · {rule_summary(rule)}").classes('font-medium')
+                            if len(patterns) > 1 or any('*' in p or '?' in p for p in patterns):
+                                ui.label(f"Patterns: {pattern_preview} ({matched_prods} known {'product' if matched_prods == 1 else 'products'})").classes('font-mono text-xs text-gray-500 break-all')
                             count = rule['archived_count']
-                            ui.label(f"{count} {'advisory' if count == 1 else 'advisories'} currently auto-filed · {rule['product_count']:,} mention this product").classes('text-xs text-gray-600')
+                            ui.label(f"{count} {'advisory' if count == 1 else 'advisories'} currently auto-filed · {rule['product_count']:,} mention matching products").classes('text-xs text-gray-600')
+                        ui.button('Edit', on_click=lambda _, r=rule: open_rule_dialog(existing=r)).props('flat dense')
                         ui.checkbox('Enabled', value=bool(rule['enabled']), on_change=lambda e, rid=rule['id']: change(lambda: store.set_rule_enabled(rid, e.value), refresh_rule_views))
                         ui.button('Delete', on_click=lambda _, r=rule: confirm_delete(r)).props('flat dense color=negative')
             show_rules()
@@ -643,32 +866,87 @@ def index():
                     pairs = sorted(pairs, key=lambda p: (f"{p['vendor']}/{p['product']}".casefold() not in uncovered_keys, p['vendor'].casefold(), p['product'].casefold()))
                 hidden = len(all_pairs) - len(pairs)
                 with ui.dialog() as dialog, ui.card().classes('w-full max-w-lg'):
-                    ui.label('Create reusable product rule').classes('text-lg font-semibold')
+                    ui.label('Add product to rule or create new rule').classes('text-lg font-semibold')
                     ui.label(f'From {cve_id} · Applies to all existing and future matching advisories.').classes('text-sm text-gray-600')
                     if hidden:
                         ui.label(f"{hidden} {'product' if hidden == 1 else 'products'} already marked as not deployed hidden.").classes('text-xs text-gray-500')
-                    pair = ui.select({i: f"{p['vendor']} / {p['product']}" for i, p in enumerate(pairs)}, value=0, label='Product this rule covers').classes('w-full')
-                    rule_kind = ui.select({'exclude': 'Product not deployed', 'baseline': 'Minimum deployed version', 'older': 'Older versions not deployed'}, value='exclude', label='Rule').classes('w-full')
+                    pair = ui.select({i: f"{p['vendor']} / {p['product']}" for i, p in enumerate(pairs)}, value=0, label='Product').classes('w-full')
+
+                    existing_container = ui.column().classes('w-full gap-1 border rounded p-2')
+
+                    def refresh_existing_rules() -> None:
+                        existing_container.clear()
+                        if pair.value is None or not (0 <= pair.value < len(pairs)):
+                            existing_container.set_visibility(False)
+                            return
+                        sel = pairs[pair.value]
+                        vendor_rules = [r for r in all_rules if r['vendor'].casefold() == sel['vendor'].casefold()]
+                        if not vendor_rules:
+                            existing_container.set_visibility(False)
+                            return
+                        existing_container.set_visibility(True)
+                        with existing_container:
+                            ui.label(f"Add {sel['product']} to an existing {sel['vendor']} rule").classes('text-xs font-semibold text-gray-700')
+                            with ui.row().classes('w-full items-center gap-2'):
+                                target_select = ui.select(
+                                    {r['id']: f"#{r['id']} · {rule_short_label(r)}" for r in vendor_rules},
+                                    value=vendor_rules[0]['id'],
+                                ).classes('flex-1')
+
+                                def attach_to_existing() -> None:
+                                    if target_select.value is None:
+                                        return
+                                    if change(lambda: store.add_products_to_rule(target_select.value, [sel['product']]), refresh_rule_views):
+                                        dialog.close()
+                                        ui.notify(f"Added {sel['vendor']}/{sel['product']} to rule #{target_select.value}")
+
+                                ui.button('Add to rule', on_click=attach_to_existing).props('outline dense')
+
+                    pair.on_value_change(lambda _: refresh_existing_rules())
+                    refresh_existing_rules()
+
+                    ui.label('Or create a new rule').classes('text-xs font-semibold text-gray-700 mt-1')
+                    rule_name = ui.input('Friendly name (optional, e.g. BIG-IP)').classes('w-full')
+                    rule_kind = ui.select(
+                        {
+                            'exclude': 'Product not deployed',
+                            'deployed': 'Deployed version(s)',
+                            'baseline': 'Minimum deployed version (branch)',
+                            'older': 'Older versions not deployed',
+                        },
+                        value='exclude',
+                        label='Rule type',
+                    ).classes('w-full')
                     rule_branch = ui.input('Numeric branch (e.g. 17.6)').classes('w-full')
-                    rule_minimum = ui.input('Version cutoff (e.g. 17.6.6)').classes('w-full')
+                    rule_minimum = ui.input('Version(s) (e.g. 17.1.3.1)').classes('w-full')
                     rule_branch.set_visibility(False)
                     rule_minimum.set_visibility(False)
-                    explanation = ui.label('No deployed systems in this branch are older than this version.').classes('text-xs text-gray-600')
-                    explanation.set_visibility(False)
-                    older_explanation = ui.label('Excludes every numeric version below the cutoff across branches. Only use if none are deployed.').classes('text-xs text-gray-600')
-                    older_explanation.set_visibility(False)
-                    rule_kind.on_value_change(lambda e: (rule_branch.set_visibility(e.value == 'baseline'), rule_minimum.set_visibility(e.value in ('baseline', 'older')), explanation.set_visibility(e.value == 'baseline'), older_explanation.set_visibility(e.value == 'older')))
-                    rule_reason = ui.input('Reason (required if not deployed)').props('placeholder="Product not deployed"').classes('w-full')
+                    explanation = ui.label('').classes('text-xs text-gray-600')
+
+                    def sync_kind(val: str) -> None:
+                        rule_branch.set_visibility(val == 'baseline')
+                        rule_minimum.set_visibility(val in ('deployed', 'baseline', 'older'))
+                        if val == 'deployed':
+                            explanation.text = 'Auto-files any numeric range that does not contain any of your deployed version(s).'
+                        elif val == 'baseline':
+                            explanation.text = 'No deployed systems in this branch are older than this version.'
+                        elif val == 'older':
+                            explanation.text = 'Excludes every numeric version below the cutoff across branches.'
+                        else:
+                            explanation.text = ''
+
+                    rule_kind.on_value_change(lambda e: sync_kind(e.value))
+                    rule_reason = ui.input('Reason (required for not deployed / older)').props('placeholder="Product not deployed"').classes('w-full')
                     def save_rule():
                         if not pairs or pair.value is None or not (0 <= pair.value < len(pairs)):
                             ui.notify('No product mapping available for this advisory.', type='negative')
                             return
                         selected = pairs[pair.value]
                         try:
-                            ident = store.add_rule(rule_kind.value, selected['vendor'], selected['product'],
+                            ident = store.add_rule(rule_kind.value, selected['vendor'], [selected['product']],
                                                    (rule_branch.value or '') if rule_kind.value == 'baseline' else '',
-                                                   (rule_minimum.value or '') if rule_kind.value in ('baseline', 'older') else '',
-                                                   rule_reason.value or '')
+                                                   (rule_minimum.value or '') if rule_kind.value in ('deployed', 'baseline', 'older') else '',
+                                                   rule_reason.value or '', rule_name.value or '')
                         except ValueError as exc:
                             ui.notify(str(exc), type='negative')
                             return
@@ -690,7 +968,6 @@ def index():
                 items = store.advisories(**query)
                 all_rules = store.rules_list() if items else []
                 rules = {rule['id']: rule for rule in all_rules}
-                excluded_products = excluded_product_keys(all_rules)
                 monitored = store.coverage()
                 monitored_set = {v['vendor'].casefold() for v in monitored}
                 active_rules = [rule for rule in all_rules if rule.get('enabled')]
@@ -764,8 +1041,8 @@ def index():
                             if item.get('disposition'):
                                 ui.button('Reopen', on_click=lambda _, cid=item['id']: change(lambda: store.set_disposition(cid, None), show_items.refresh)).props('flat dense').tooltip('Clear manual decision and reapply rules')
                             ui.button('Edit notes' if item.get('notes') else 'Add note', on_click=lambda _, i=item: edit_notes(i)).props('flat dense')
-                            if has_unexcluded_product(item.get('products'), excluded_products):
-                                ui.button('Create rule', on_click=lambda _, cid=item['id']: product_rule(cid)).props('flat dense')
+                            if has_unexcluded_product(item.get('products'), all_rules):
+                                ui.button('Rule…', on_click=lambda _, cid=item['id']: product_rule(cid)).props('flat dense').tooltip('Add product to an existing rule or create a new rule')
                         if item.get('notes'):
                             ui.label('Note: ' + item['notes']).classes('text-xs text-gray-600 whitespace-pre-wrap')
                         detail_label = ('View technical details (NVD + CSAF)' if sources == 'nvd,csaf'
@@ -796,11 +1073,13 @@ def index():
                     completed_refresh = advisory_panel('reviewed')
     def refresh_rule_views():
         show_rules.refresh()
+        show_products.refresh()
         inbox_refresh()
         archive_refresh()
         completed_refresh()
     def refresh_coverage_views():
         show_coverage.refresh()
+        show_products.refresh()
         show_rules.refresh()
         inbox_refresh()
         archive_refresh()
@@ -812,6 +1091,7 @@ def index():
         inbox_refresh()
         archive_refresh()
         completed_refresh()
+        show_products.refresh()
         show_providers.refresh()
     last_generation = sync_generation
     def refresh_after_background_sync():
@@ -821,6 +1101,7 @@ def index():
             inbox_refresh()
             archive_refresh()
             completed_refresh()
+            show_products.refresh()
             show_providers.refresh()
     ui.timer(5, refresh_after_background_sync)
     def refresh_active_tab(event):
@@ -834,6 +1115,8 @@ def index():
                 archive_refresh()
         elif selected == coverage_tab._props['name']:
             show_coverage.refresh()
+        elif selected == products_tab._props['name']:
+            show_products.refresh()
         elif selected == rules_tab._props['name']:
             show_rules.refresh()
         elif selected == sources_tab._props['name']:

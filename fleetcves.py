@@ -29,6 +29,10 @@ from rules import (
     _vulnerable_matches,
     evaluate,
     evaluate_csaf,
+    parse_deployed_versions,
+    pattern_matches,
+    product_matches_rule,
+    product_patterns,
     uncovered_products,
 )
 
@@ -168,6 +172,34 @@ def _migrate_csaf_documents_table(db: sqlite3.Connection) -> None:
     db.execute('CREATE INDEX IF NOT EXISTS csaf_document_cves_cve ON csaf_document_cves(cve_id)')
 
 
+def _migrate_rules_table(db: sqlite3.Connection) -> None:
+    """Ensure rules table supports optional name and kind='deployed'."""
+    row = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='rules'").fetchone()
+    if row is None:
+        db.execute('''CREATE TABLE rules (
+            id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT '',
+            kind TEXT NOT NULL CHECK(kind IN ('exclude','baseline','deployed')),
+            vendor TEXT NOT NULL, product TEXT NOT NULL, branch TEXT,
+            minimum_version TEXT, reason TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1)''')
+        return
+    cols = {col['name'] for col in db.execute('PRAGMA table_info(rules)')}
+    if 'name' in cols and "'deployed'" in (row['sql'] or ''):
+        return
+    existing = [dict(r) for r in db.execute('SELECT * FROM rules ORDER BY id')]
+    db.execute('DROP TABLE rules')
+    db.execute('''CREATE TABLE rules (
+        id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT '',
+        kind TEXT NOT NULL CHECK(kind IN ('exclude','baseline','deployed')),
+        vendor TEXT NOT NULL, product TEXT NOT NULL, branch TEXT,
+        minimum_version TEXT, reason TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1)''')
+    for r in existing:
+        db.execute(
+            'INSERT INTO rules(id,name,kind,vendor,product,branch,minimum_version,reason,enabled) VALUES (?,?,?,?,?,?,?,?,?)',
+            (r['id'], r.get('name', ''), r['kind'], r['vendor'], r['product'], r['branch'],
+             r['minimum_version'], r['reason'], r['enabled']),
+        )
+
+
 def initialize() -> None:
     with database() as db:
         db.execute('PRAGMA journal_mode = WAL')
@@ -184,10 +216,7 @@ def initialize() -> None:
         if 'sources' not in columns:
             db.execute("ALTER TABLE cves ADD COLUMN sources TEXT NOT NULL DEFAULT 'nvd'")
         db.execute('CREATE TABLE IF NOT EXISTS coverage (vendor TEXT PRIMARY KEY COLLATE NOCASE)')
-        db.execute('''CREATE TABLE IF NOT EXISTS rules (
-            id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('exclude','baseline')),
-            vendor TEXT NOT NULL, product TEXT NOT NULL, branch TEXT,
-            minimum_version TEXT, reason TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1)''')
+        _migrate_rules_table(db)
         db.execute('''CREATE TABLE IF NOT EXISTS advisory_products (
             cve_id TEXT NOT NULL REFERENCES cves(id), vendor TEXT NOT NULL COLLATE NOCASE,
             product TEXT NOT NULL COLLATE NOCASE, PRIMARY KEY(cve_id,vendor,product)) WITHOUT ROWID''')
@@ -853,19 +882,54 @@ def sync_all(force: bool = False, on_progress: Callable[..., Any] | None = None)
     return results
 
 
+def _matching_db_products(db: sqlite3.Connection, vendor: str, patterns: list[str]) -> list[str]:
+    """Return distinct advisory_products names for vendor matching any pattern in patterns."""
+    if not vendor or not patterns:
+        return []
+    distinct = [row['product'] for row in db.execute('SELECT DISTINCT product FROM advisory_products WHERE vendor=?', (vendor,))]
+    return [prod for prod in distinct if any(pattern_matches(prod, pat) for pat in patterns)]
+
+
+def _reevaluate_vendor_products(
+    db: sqlite3.Connection,
+    vendor: str,
+    products: list[str],
+    active: list[dict[str, Any]],
+    monitored: set[str],
+) -> None:
+    """Re-evaluate non-reviewed advisories matching any (vendor, product) in products."""
+    if not products:
+        return
+    seen: set[str] = set()
+    for i in range(0, len(products), 500):
+        chunk = products[i:i + 500]
+        placeholders = ','.join('?' for _ in chunk)
+        rows_to_check = db.execute(
+            f'''SELECT DISTINCT c.id, c.raw FROM advisory_products ap
+                JOIN cves c ON c.id=ap.cve_id
+                LEFT JOIN triage t ON t.cve_id=c.id
+                WHERE ap.vendor=? AND ap.product IN ({placeholders})
+                AND t.completed_at IS NULL AND t.disposition IS NULL''',  # noqa: S608
+            (vendor, *chunk),
+        ).fetchall()
+        for row in rows_to_check:
+            if row['id'] not in seen:
+                seen.add(row['id'])
+                _decision(db, row['id'], row['raw'], active, monitored)
+
+
 def _reevaluate_ruled_advisories(
     db: sqlite3.Connection,
     active: list[dict[str, Any]],
     monitored: set[str],
 ) -> None:
-    """Re-evaluate non-reviewed advisories mentioning any enabled rule's product."""
-    rows_to_check = db.execute('''SELECT DISTINCT c.id, c.raw FROM advisory_products ap
-        JOIN rules r ON r.enabled=1 AND ap.vendor=r.vendor AND ap.product=r.product
-        JOIN cves c ON c.id=ap.cve_id
-        LEFT JOIN triage t ON t.cve_id=c.id
-        WHERE t.completed_at IS NULL AND t.disposition IS NULL''').fetchall()
-    for row in rows_to_check:
-        _decision(db, row['id'], row['raw'], active, monitored)
+    """Re-evaluate non-reviewed advisories mentioning any enabled rule's products or globs."""
+    by_vendor: dict[str, list[str]] = {}
+    for rule in active:
+        by_vendor.setdefault(rule['vendor'], []).extend(product_patterns(rule['product']))
+    for vendor, patterns in by_vendor.items():
+        matched = _matching_db_products(db, vendor, patterns)
+        _reevaluate_vendor_products(db, vendor, matched, active, monitored)
 
 
 def _reevaluate_coverage_change(
@@ -896,16 +960,26 @@ def _reevaluate_coverage_change(
     else:
         # Removed a monitored vendor while others remain: advisories referencing it + an active rule may now auto-file.
         if active:
+            ruled_cves: set[str] = set()
+            by_vendor: dict[str, list[str]] = {}
+            for rule in active:
+                by_vendor.setdefault(rule['vendor'], []).extend(product_patterns(rule['product']))
+            for rule_vendor, patterns in by_vendor.items():
+                matched = _matching_db_products(db, rule_vendor, patterns)
+                for i in range(0, len(matched), 500):
+                    chunk = matched[i:i + 500]
+                    placeholders = ','.join('?' for _ in chunk)
+                    for r in db.execute(
+                        f'SELECT DISTINCT cve_id FROM advisory_products WHERE vendor=? AND product IN ({placeholders})',  # noqa: S608
+                        (rule_vendor, *chunk),
+                    ):
+                        ruled_cves.add(r['cve_id'])
             for row in db.execute('''SELECT DISTINCT c.id, c.raw FROM advisory_products ap
                     JOIN cves c ON c.id=ap.cve_id
                     LEFT JOIN triage t ON t.cve_id=c.id
-                    WHERE ap.vendor=? AND t.completed_at IS NULL AND t.disposition IS NULL
-                    AND EXISTS (
-                        SELECT 1 FROM advisory_products ap2
-                        JOIN rules r ON r.enabled=1 AND ap2.vendor=r.vendor AND ap2.product=r.product
-                        WHERE ap2.cve_id=c.id
-                    )''', (vendor,)).fetchall():
-                _decision(db, row['id'], row['raw'], active, after)
+                    WHERE ap.vendor=? AND t.completed_at IS NULL AND t.disposition IS NULL''', (vendor,)).fetchall():
+                if row['id'] in ruled_cves:
+                    _decision(db, row['id'], row['raw'], active, after)
 
 
 def coverage():
@@ -933,39 +1007,234 @@ def remove_coverage(vendor):
             _reevaluate_coverage_change(db, vendor, before, after)
 
 
-def rules_list():
-    return rows('''SELECT r.*, (SELECT COUNT(*) FROM triage t WHERE t.rule_ids IS NOT NULL
-        AND EXISTS (SELECT 1 FROM json_each(t.rule_ids) WHERE value=r.id)) AS archived_count,
-        (SELECT COUNT(*) FROM advisory_products ap WHERE ap.vendor=r.vendor AND ap.product=r.product) AS product_count
-        FROM rules r ORDER BY r.id''')
+def rules_list() -> list[dict[str, Any]]:
+    with database() as db:
+        base = [dict(row) for row in db.execute('''SELECT r.*, (SELECT COUNT(*) FROM triage t WHERE t.rule_ids IS NOT NULL
+            AND EXISTS (SELECT 1 FROM json_each(t.rule_ids) WHERE value=r.id)) AS archived_count
+            FROM rules r ORDER BY r.id''')]
+        vendor_cache: dict[str, list[str]] = {}
+        for rule in base:
+            patterns = product_patterns(rule['product'])
+            rule['patterns'] = patterns
+            vendor_key = rule['vendor'].casefold()
+            if vendor_key not in vendor_cache:
+                vendor_cache[vendor_key] = [
+                    row['product'] for row in db.execute('SELECT DISTINCT product FROM advisory_products WHERE vendor=?', (rule['vendor'],))
+                ]
+            matched = [p for p in vendor_cache[vendor_key] if any(pattern_matches(p, pat) for pat in patterns)]
+            rule['matched_product_count'] = len(matched)
+            if not matched:
+                rule['product_count'] = 0
+            elif len(matched) == 1:
+                rule['product_count'] = db.execute(
+                    'SELECT COUNT(*) FROM advisory_products WHERE vendor=? AND product=?', (rule['vendor'], matched[0])
+                ).fetchone()[0]
+            else:
+                cve_ids: set[str] = set()
+                for i in range(0, len(matched), 500):
+                    chunk = matched[i:i + 500]
+                    placeholders = ','.join('?' for _ in chunk)
+                    for row in db.execute(
+                        f'SELECT DISTINCT cve_id FROM advisory_products WHERE vendor=? AND product IN ({placeholders})',  # noqa: S608
+                        (rule['vendor'], *chunk),
+                    ):
+                        cve_ids.add(row['cve_id'])
+                rule['product_count'] = len(cve_ids)
+        return base
 
 
-def reevaluate(db, vendor, product):
+def reevaluate(db: sqlite3.Connection, vendor: str, product: str) -> None:
     active = _enabled(db)
     monitored = _monitored(db)
-    for row in db.execute('''SELECT c.id,c.raw FROM advisory_products ap
-                             JOIN cves c ON c.id=ap.cve_id
-                             LEFT JOIN triage t ON t.cve_id=c.id
-                             WHERE ap.vendor=? AND ap.product=?
-                             AND t.completed_at IS NULL AND t.disposition IS NULL''', (vendor, product)):
-        _decision(db, row['id'], row['raw'], active, monitored)
+    matched = _matching_db_products(db, vendor, product_patterns(product))
+    _reevaluate_vendor_products(db, vendor, matched, active, monitored)
 
 
-def add_rule(kind, vendor, product, branch='', minimum_version='', reason=''):
-    vendor, product, branch, minimum_version, reason = (s.strip() for s in (vendor, product, branch, minimum_version, reason))
-    parsed_min = _version(minimum_version) if minimum_version else None
-    if (kind not in ('exclude', 'baseline', 'older') or not vendor or not product
-            or (kind == 'baseline' and (_version(branch) is None or parsed_min is None or not _branch_contains(parsed_min, branch)))
-            or (kind == 'exclude' and (branch or minimum_version))
-            or (kind == 'older' and (branch or parsed_min is None))):
-        raise ValueError('Specify a vendor/product and, for baselines or older versions, valid numeric version fields')
-    if kind in ('exclude', 'older') and not reason:
-        raise ValueError('Exclusion requires a reason')
+def _normalize_rule_products(product: str | list[str]) -> str:
+    """Normalize one or more product names/globs into newline-separated storage format."""
+    if isinstance(product, list):
+        raw_items = [str(item) for item in product]
+    elif isinstance(product, str):
+        raw_items = product.splitlines() if '\n' in product else product.split(',')
+    else:
+        raise ValueError('Product is required')
+    patterns: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        cleaned = item.strip()
+        if not cleaned:
+            continue
+        if ('*' in cleaned or '?' in cleaned) and not any(ch.isalnum() for ch in cleaned):
+            raise ValueError(f'Wildcard pattern must include a product prefix or stem: {cleaned!r}')
+        key = cleaned.casefold()
+        if key not in seen:
+            seen.add(key)
+            patterns.append(cleaned)
+    if not patterns:
+        raise ValueError('Specify at least one product or glob pattern')
+    return '\n'.join(patterns)
+
+
+def _validate_rule_fields(
+    kind: str,
+    vendor: str,
+    product: str | list[str],
+    branch: str = '',
+    minimum_version: str = '',
+    reason: str = '',
+    name: str = '',
+) -> tuple[str, str, str, str | None, str | None, str, str]:
+    vendor = (vendor or '').strip()
+    branch = (branch or '').strip()
+    minimum_version = (minimum_version or '').strip()
+    reason = (reason or '').strip()
+    name = (name or '').strip()
+    if kind not in ('exclude', 'baseline', 'older', 'deployed') or not vendor:
+        raise ValueError('Specify a valid rule kind, vendor, and product')
+    normalized_product = _normalize_rule_products(product)
+    if kind == 'exclude':
+        if branch or minimum_version:
+            raise ValueError('Product exclusion does not take branch or version fields')
+        if not reason:
+            raise ValueError('Exclusion requires a reason')
+        return 'exclude', vendor, normalized_product, None, None, reason, name
+    if kind == 'baseline':
+        parsed_min = _version(minimum_version) if minimum_version else None
+        if _version(branch) is None or parsed_min is None or not _branch_contains(parsed_min, branch):
+            raise ValueError('Specify a numeric branch and a minimum version on that branch')
+        return 'baseline', vendor, normalized_product, branch, minimum_version, reason, name
+    if kind == 'older':
+        if branch or _version(minimum_version) is None:
+            raise ValueError('Specify a numeric version cutoff without a branch')
+        if not reason:
+            raise ValueError('Exclusion requires a reason')
+        return 'exclude', vendor, normalized_product, None, minimum_version, reason, name
+    # kind == 'deployed'
+    if branch or parse_deployed_versions(minimum_version) is None:
+        raise ValueError('Specify one or more comma-separated numeric deployed versions (e.g. 17.1.3.1)')
+    normalized_versions = ', '.join(token.strip() for token in minimum_version.split(',') if token.strip())
+    return 'deployed', vendor, normalized_product, None, normalized_versions, reason, name
+
+
+def add_rule(
+    kind: str,
+    vendor: str,
+    product: str | list[str],
+    branch: str = '',
+    minimum_version: str = '',
+    reason: str = '',
+    name: str = '',
+) -> int:
+    stored_kind, vendor, norm_product, norm_branch, norm_min, reason, name = _validate_rule_fields(
+        kind, vendor, product, branch, minimum_version, reason, name
+    )
     with database() as db:
-        ident = db.execute('INSERT INTO rules(kind,vendor,product,branch,minimum_version,reason) VALUES (?,?,?,?,?,?)',
-                           ('exclude' if kind == 'older' else kind, vendor, product, branch or None, minimum_version or None, reason)).lastrowid
-        reevaluate(db, vendor, product)
+        cur = db.execute(
+            'INSERT INTO rules(name,kind,vendor,product,branch,minimum_version,reason) VALUES (?,?,?,?,?,?,?)',
+            (name, stored_kind, vendor, norm_product, norm_branch, norm_min, reason),
+        )
+        ident = int(cur.lastrowid or 0)
+        reevaluate(db, vendor, norm_product)
         return ident
+
+
+def update_rule(
+    ident: int,
+    kind: str,
+    vendor: str,
+    product: str | list[str],
+    branch: str = '',
+    minimum_version: str = '',
+    reason: str = '',
+    name: str = '',
+) -> None:
+    """Update an existing rule in place and re-evaluate all affected advisories."""
+    stored_kind, vendor, norm_product, norm_branch, norm_min, reason, name = _validate_rule_fields(
+        kind, vendor, product, branch, minimum_version, reason, name
+    )
+    with database() as db:
+        old = db.execute('SELECT vendor,product FROM rules WHERE id=?', (ident,)).fetchone()
+        if not old:
+            raise ValueError('Rule not found')
+        archived_by_rule = db.execute('''SELECT c.id, c.raw FROM triage t
+            JOIN cves c ON c.id=t.cve_id
+            WHERE t.completed_at IS NULL AND t.rule_ids IS NOT NULL
+            AND EXISTS (SELECT 1 FROM json_each(t.rule_ids) WHERE value=?)''', (ident,)).fetchall()
+        db.execute(
+            'UPDATE rules SET name=?,kind=?,vendor=?,product=?,branch=?,minimum_version=?,reason=? WHERE id=?',
+            (name, stored_kind, vendor, norm_product, norm_branch, norm_min, reason, ident),
+        )
+        active = _enabled(db)
+        monitored = _monitored(db)
+        for row in archived_by_rule:
+            _decision(db, row['id'], row['raw'], active, monitored)
+        reevaluate(db, old['vendor'], old['product'])
+        if old['vendor'].casefold() != vendor.casefold() or old['product'] != norm_product:
+            reevaluate(db, vendor, norm_product)
+
+
+def add_products_to_rule(ident: int, products: list[str]) -> list[str]:
+    """Append one or more exact product names/patterns to an existing rule and re-evaluate."""
+    if not products:
+        raise ValueError('Specify at least one product')
+    with database() as db:
+        rule = db.execute('SELECT vendor,product FROM rules WHERE id=?', (ident,)).fetchone()
+        if not rule:
+            raise ValueError('Rule not found')
+        combined = _normalize_rule_products(product_patterns(rule['product']) + [str(p) for p in products])
+        db.execute('UPDATE rules SET product=? WHERE id=?', (combined, ident))
+        reevaluate(db, rule['vendor'], combined)
+        return product_patterns(combined)
+
+
+def preview_rule_products(vendor: str, product_spec: str | list[str]) -> list[str]:
+    """Return sorted known DB products for vendor matching product_spec (for live UI preview)."""
+    vendor = (vendor or '').strip()
+    if not vendor:
+        return []
+    try:
+        normalized = _normalize_rule_products(product_spec)
+    except ValueError:
+        return []
+    with database() as db:
+        return sorted(_matching_db_products(db, vendor, product_patterns(normalized)))
+
+
+def vendor_products(vendor: str) -> list[dict[str, Any]]:
+    """All known products for a vendor sorted by CVE count, annotated with matching rules."""
+    vendor = (vendor or '').strip()
+    if not vendor:
+        return []
+    with database() as db:
+        vendor_rules = [dict(r) for r in db.execute('SELECT * FROM rules WHERE lower(vendor)=lower(?) ORDER BY id', (vendor,))]
+        stats = db.execute('''SELECT ap.product,
+                COUNT(*) AS cve_count,
+                SUM(CASE WHEN t.completed_at IS NULL AND t.rule_ids IS NULL THEN 1 ELSE 0 END) AS inbox_count
+            FROM advisory_products ap
+            LEFT JOIN triage t ON t.cve_id=ap.cve_id
+            WHERE ap.vendor=?
+            GROUP BY ap.product
+            ORDER BY cve_count DESC, ap.product ASC''', (vendor,)).fetchall()
+        items: list[dict[str, Any]] = []
+        for row in stats:
+            prod = row['product']
+            matching = [
+                {
+                    'id': r['id'], 'name': r['name'], 'kind': r['kind'],
+                    'minimum_version': r['minimum_version'], 'branch': r['branch'],
+                    'enabled': bool(r['enabled']),
+                }
+                for r in vendor_rules
+                if product_matches_rule(vendor, prod, r)
+            ]
+            items.append({
+                'vendor': vendor,
+                'product': prod,
+                'cve_count': row['cve_count'],
+                'inbox_count': row['inbox_count'] or 0,
+                'matching_rules': matching,
+            })
+        return items
 
 
 def set_rule_enabled(ident, enabled):
@@ -1259,12 +1528,25 @@ def main():
     remove_cov.add_argument('vendor')
     sub.add_parser('rules')
     rule = sub.add_parser('add-rule')
-    rule.add_argument('kind', choices=['exclude', 'baseline', 'older'])
+    rule.add_argument('kind', choices=['exclude', 'baseline', 'older', 'deployed'])
     rule.add_argument('vendor')
     rule.add_argument('product')
+    rule.add_argument('--name', default='')
     rule.add_argument('--branch', default='')
     rule.add_argument('--minimum-version', default='')
     rule.add_argument('--reason', default='')
+    edit_rule = sub.add_parser('edit-rule')
+    edit_rule.add_argument('id', type=int)
+    edit_rule.add_argument('--name', default=None)
+    edit_rule.add_argument('--kind', choices=['exclude', 'baseline', 'older', 'deployed'], default=None)
+    edit_rule.add_argument('--vendor', default=None)
+    edit_rule.add_argument('--product', default=None)
+    edit_rule.add_argument('--branch', default=None)
+    edit_rule.add_argument('--minimum-version', default=None)
+    edit_rule.add_argument('--reason', default=None)
+    add_rp = sub.add_parser('add-rule-product')
+    add_rp.add_argument('id', type=int)
+    add_rp.add_argument('products', nargs='+')
     enable = sub.add_parser('enable-rule')
     enable.add_argument('id', type=int)
     disable = sub.add_parser('disable-rule')
@@ -1340,7 +1622,24 @@ def main():
     elif args.command == 'rules':
         print(json.dumps(rules_list(), indent=2))
     elif args.command == 'add-rule':
-        print(add_rule(args.kind, args.vendor, args.product, args.branch, args.minimum_version, args.reason))
+        print(add_rule(args.kind, args.vendor, args.product, args.branch, args.minimum_version, args.reason, args.name))
+    elif args.command == 'edit-rule':
+        existing = next((r for r in rules_list() if r['id'] == args.id), None)
+        if not existing:
+            raise ValueError('Rule not found')
+        default_kind = 'older' if existing['kind'] == 'exclude' and existing['minimum_version'] else existing['kind']
+        update_rule(
+            args.id,
+            args.kind if args.kind is not None else default_kind,
+            args.vendor if args.vendor is not None else existing['vendor'],
+            args.product if args.product is not None else existing['product'],
+            args.branch if args.branch is not None else (existing['branch'] or ''),
+            args.minimum_version if args.minimum_version is not None else (existing['minimum_version'] or ''),
+            args.reason if args.reason is not None else (existing['reason'] or ''),
+            args.name if args.name is not None else (existing['name'] or ''),
+        )
+    elif args.command == 'add-rule-product':
+        print(json.dumps(add_products_to_rule(args.id, args.products)))
     elif args.command == 'enable-rule':
         set_rule_enabled(args.id, True)
     elif args.command == 'disable-rule':

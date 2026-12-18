@@ -1,10 +1,71 @@
 """Conservative advisory suppression rules for NVD configurations and CSAF advisories."""
 
+import fnmatch
 import re
 from typing import Any
 
 _NUMERIC = re.compile(r"[0-9]+(?:\.[0-9]+)*\Z")
 _MAX_DEPTH = 64
+_VALID_KINDS = ('exclude', 'baseline', 'deployed')
+
+
+def product_patterns(product_spec: str | list[str] | None) -> list[str]:
+    """Return ordered, non-empty product names or glob patterns from a stored rule specification."""
+    if isinstance(product_spec, list):
+        raw_items = product_spec
+    elif isinstance(product_spec, str):
+        raw_items = product_spec.splitlines()
+    else:
+        return []
+    patterns: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        cleaned = str(item).strip()
+        if cleaned and cleaned.casefold() not in seen:
+            seen.add(cleaned.casefold())
+            patterns.append(cleaned)
+    return patterns
+
+
+def pattern_matches(product: str, pattern: str) -> bool:
+    """Case-insensitive exact or glob (*, ?) match for a single product name."""
+    if not product or not pattern:
+        return False
+    prod_cf = product.casefold()
+    pat_cf = pattern.casefold()
+    if '*' in pat_cf or '?' in pat_cf:
+        if not any(ch.isalnum() for ch in pat_cf):
+            return False
+        return fnmatch.fnmatchcase(prod_cf, pat_cf)
+    return prod_cf == pat_cf
+
+
+def product_matches_rule(vendor: str, product: str, rule: dict[str, Any]) -> bool:
+    """Return True when (vendor, product) matches the rule's vendor and any of its product patterns."""
+    if not vendor or not product or vendor in ('*', '-') or product in ('*', '-'):
+        return False
+    if vendor.casefold() != str(rule.get('vendor', '')).casefold():
+        return False
+    return any(pattern_matches(product, pattern) for pattern in product_patterns(rule.get('product')))
+
+
+def parse_deployed_versions(value: str | None) -> list[tuple[int, ...]] | None:
+    """Parse one or more comma-separated numeric deployed versions; None if empty or any is invalid."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    parsed: list[tuple[int, ...]] = []
+    seen: set[tuple[int, ...]] = set()
+    for token in value.split(','):
+        cleaned = token.strip()
+        if not cleaned:
+            continue
+        ver = _version(cleaned)
+        if ver is None:
+            return None
+        if ver not in seen:
+            seen.add(ver)
+            parsed.append(ver)
+    return parsed or None
 
 
 def _cpe_parts(criteria):
@@ -99,11 +160,44 @@ def _older_covers(match, parts, rule):
     comparison = _compare(upper, minimum)
     return comparison < 0 or (comparison == 0 and bool(end_exclusive))
 
+def _deployed_covers(match: dict[str, Any], parts: list[str], rule: dict[str, Any]) -> bool:
+    """Return True only when every declared deployed version is provably outside the affected range."""
+    deployed = parse_deployed_versions(rule.get('minimum_version'))
+    if not deployed:
+        return False
+    start, start_exclusive = match.get('versionStartIncluding'), match.get('versionStartExcluding')
+    end, end_exclusive = match.get('versionEndIncluding'), match.get('versionEndExcluding')
+    if (start and start_exclusive) or (end and end_exclusive):
+        return False
+    has_bounds = bool(start or start_exclusive or end or end_exclusive)
+    if has_bounds:
+        lower = _version(start or start_exclusive) if (start or start_exclusive) else None
+        upper = _version(end or end_exclusive) if (end or end_exclusive) else None
+        if ((start or start_exclusive) and lower is None) or ((end or end_exclusive) and upper is None):
+            return False
+        if lower is not None and upper is not None and _compare(lower, upper) > 0:
+            return False
+        for ver in deployed:
+            below = lower is not None and (
+                _compare(ver, lower) < 0 or (_compare(ver, lower) == 0 and bool(start_exclusive))
+            )
+            above = upper is not None and (
+                _compare(ver, upper) > 0 or (_compare(ver, upper) == 0 and bool(end_exclusive))
+            )
+            if not (below or above):
+                return False
+        return True
+    if not match.get('version') and parts[6] not in ('*', '-'):
+        return False
+    exact = _version(match.get('version') or parts[5])
+    if exact is None:
+        return False
+    return all(_compare(ver, exact) != 0 for ver in deployed)
+
+
 def _matches_product(parts, rule):
     vendor, product = parts[3:5]
-    return (vendor not in ('*', '-') and product not in ('*', '-')
-            and vendor.casefold() == str(rule.get('vendor', '')).casefold()
-            and product.casefold() == str(rule.get('product', '')).casefold())
+    return product_matches_rule(vendor, product, rule)
 
 
 def _vulnerable_matches(cve):
@@ -155,11 +249,13 @@ def _affected_range(match, parts):
 def _cover_match(match: dict[str, Any], parts: list[str], rules: list[dict[str, Any]]) -> tuple[dict[str, Any], int] | None:
     """Return the first enabled rule and numeric ID covering one vulnerable NVD match."""
     for rule in rules:
-        if not rule.get('enabled', True) or rule.get('kind') not in ('exclude', 'baseline'):
+        if not rule.get('enabled', True) or rule.get('kind') not in _VALID_KINDS:
             continue
         if not _matches_product(parts, rule):
             continue
         if rule['kind'] == 'baseline' and not _baseline_covers(match, parts, rule):
+            continue
+        if rule['kind'] == 'deployed' and not _deployed_covers(match, parts, rule):
             continue
         if rule['kind'] == 'exclude' and rule.get('minimum_version') and not _older_covers(match, parts, rule):
             continue
@@ -231,6 +327,9 @@ def evaluate(
         if rule['kind'] == 'baseline':
             text = (f"rule #{rule_id} baseline for {product}, branch {rule.get('branch')} "
                     f"(minimum {rule.get('minimum_version')}), affected {_affected_range(match, parts)}")
+        elif rule['kind'] == 'deployed':
+            text = (f"rule #{rule_id} deployed version(s) {rule.get('minimum_version')} for {product}, "
+                    f"affected {_affected_range(match, parts)}")
         elif rule.get('minimum_version'):
             text = (f"rule #{rule_id} versions below {rule['minimum_version']} not deployed for {product}, "
                     f"affected {_affected_range(match, parts)}")
@@ -458,6 +557,43 @@ def _csaf_affected_products(document):
     return entries
 
 
+def _cover_csaf_entry(
+    vendor: str,
+    product: str,
+    fixed: tuple[int, ...] | None,
+    rules: list[dict[str, Any]],
+) -> tuple[dict[str, Any], int] | None:
+    """Return the first enabled rule and numeric ID covering one affected CSAF entry."""
+    for rule in rules:
+        if not rule.get('enabled', True) or rule.get('kind') not in _VALID_KINDS:
+            continue
+        if not product_matches_rule(vendor, product, rule):
+            continue
+        try:
+            rule_id = int(rule['id'])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if rule['kind'] == 'deployed':
+            deployed = parse_deployed_versions(rule.get('minimum_version'))
+            if fixed is None or not deployed or any(_compare(ver, fixed) < 0 for ver in deployed):
+                continue
+            return rule, rule_id
+        minimum = _version(rule.get('minimum_version')) if rule.get('minimum_version') else None
+        if rule['kind'] == 'baseline':
+            if (fixed is None or minimum is None
+                    or not _branch_contains(minimum, rule.get('branch'))
+                    or not _branch_contains(fixed, rule.get('branch'))
+                    or _compare(fixed, minimum) > 0):
+                continue
+            return rule, rule_id
+        if rule.get('minimum_version'):
+            if fixed is None or minimum is None or _compare(fixed, minimum) > 0:
+                continue
+            return rule, rule_id
+        return rule, rule_id
+    return None
+
+
 def evaluate_csaf(
     document: dict[str, Any],
     rules: list[dict[str, Any]],
@@ -467,11 +603,10 @@ def evaluate_csaf(
 
     Mirrors evaluate(): the advisory auto-files only when each monitored affected product is
     covered and at least one rule matches. Unidentified products always keep the advisory in
-    the Inbox. Version-based rules (baseline and 'older' exclusions) rely on fixed-version
-    inference: a numeric vendor_fix remediation version F bounds the affected line (fixed in F
-    means the affected versions lie below F), so F at or below the rule's minimum/cutoff covers
-    the advisory. Unparseable versions, ambiguous fixes, and unidentified products stay
-    in the Inbox.
+    the Inbox. Version-based rules (baseline, deployed, and 'older' exclusions) rely on
+    fixed-version inference: a numeric vendor_fix remediation version F bounds the affected
+    line (fixed in F means the affected versions lie below F). Unparseable versions, ambiguous
+    fixes, and unidentified products stay in the Inbox.
     """
     entries = _csaf_affected_products(document)
     if not entries:
@@ -485,33 +620,7 @@ def evaluate_csaf(
         vendor, product, fixed = entry['vendor'], entry['product'], entry['fixed']
         if not vendor or not product:
             return None
-        covered = None
-        for rule in rules:
-            if not rule.get('enabled', True) or rule.get('kind') not in ('exclude', 'baseline'):
-                continue
-            if vendor.casefold() != str(rule.get('vendor', '')).casefold() or product.casefold() != str(rule.get('product', '')).casefold():
-                continue
-            try:
-                rule_id = int(rule['id'])
-            except (KeyError, TypeError, ValueError):
-                continue
-            minimum = _version(rule.get('minimum_version')) if rule.get('minimum_version') else None
-            if rule['kind'] == 'baseline':
-                if (fixed is None or minimum is None
-                        or not _branch_contains(minimum, rule.get('branch'))
-                        or not _branch_contains(fixed, rule.get('branch'))
-                        or _compare(fixed, minimum) > 0):
-                    continue
-                covered = rule, rule_id
-                break
-            if rule.get('minimum_version'):
-                # 'older' exclusion: only fixed-version inference can prove coverage.
-                if fixed is None or minimum is None or _compare(fixed, minimum) > 0:
-                    continue
-                covered = rule, rule_id
-                break
-            covered = rule, rule_id
-            break
+        covered = _cover_csaf_entry(vendor, product, fixed, rules)
         if covered is None:
             if monitored and vendor.casefold() not in monitored:
                 key = vendor.casefold()
@@ -527,6 +636,9 @@ def evaluate_csaf(
         if rule['kind'] == 'baseline':
             text = (f"rule #{rule_id} baseline for {vendor}/{product}, branch {rule.get('branch')} "
                     f"(minimum {rule.get('minimum_version')}), CSAF fixed in {version_text} at or below the minimum")
+        elif rule['kind'] == 'deployed':
+            text = (f"rule #{rule_id} deployed version(s) {rule.get('minimum_version')} for {vendor}/{product}, "
+                    f"CSAF fixed in {version_text} at or below deployed version(s)")
         elif rule.get('minimum_version'):
             text = (f"rule #{rule_id} versions below {rule.get('minimum_version')} not deployed for {vendor}/{product}, "
                     f"CSAF fixed in {version_text} at or below the cutoff")
@@ -564,24 +676,7 @@ def uncovered_products(
             vendor, product, fixed = entry['vendor'], entry['product'], entry['fixed']
             if not vendor or not product:
                 return None
-            covered = False
-            for rule in rules:
-                if not rule.get('enabled', True) or rule.get('kind') not in ('exclude', 'baseline'):
-                    continue
-                if vendor.casefold() != str(rule.get('vendor', '')).casefold() or product.casefold() != str(rule.get('product', '')).casefold():
-                    continue
-                minimum = _version(rule.get('minimum_version')) if rule.get('minimum_version') else None
-                if rule['kind'] == 'baseline':
-                    if (fixed is None or minimum is None
-                            or not _branch_contains(minimum, rule.get('branch'))
-                            or not _branch_contains(fixed, rule.get('branch'))
-                            or _compare(fixed, minimum) > 0):
-                        continue
-                elif rule.get('minimum_version'):
-                    if fixed is None or minimum is None or _compare(fixed, minimum) > 0:
-                        continue
-                covered = True
-                break
+            covered = _cover_csaf_entry(vendor, product, fixed, rules) is not None
             if covered:
                 any_covered = True
             elif not monitored or vendor.casefold() in monitored:

@@ -258,6 +258,51 @@ class AdvisoryTest(unittest.TestCase):
         app.remove_coverage('f5')
         self.assertEqual(app.advisory_count(state='auto_archived'), 0)
 
+    def test_update_rule_add_products_and_vendor_catalog(self):
+        rollup = advisory(
+            'CVE-2026-42930',
+            matches=[
+                {'vulnerable': True, 'criteria': 'cpe:2.3:a:f5:big-ip_ltm:*:*:*:*:*:*:*:*', 'versionStartIncluding': '17.1.0', 'versionEndIncluding': '17.1.3'},
+                {'vulnerable': True, 'criteria': 'cpe:2.3:a:f5:big-ip_ltm:*:*:*:*:*:*:*:*', 'versionStartIncluding': '17.5.0', 'versionEndIncluding': '17.5.1'},
+                {'vulnerable': True, 'criteria': 'cpe:2.3:a:f5:big-ip_gtm:21.0.0:*:*:*:*:*:*:*'},
+            ],
+        )
+        nginx_cve = advisory('CVE-2026-50001', matches=[{'vulnerable': True, 'criteria': 'cpe:2.3:a:f5:nginx_plus:1.0:*:*:*:*:*:*:*'}])
+        self.sync(rollup, nginx_cve)
+        # Bare wildcard pattern is rejected.
+        with self.assertRaisesRegex(ValueError, 'prefix'):
+            app.add_rule('exclude', 'f5', '*', reason='Too broad')
+        rid = app.add_rule('deployed', 'f5', 'big-ip_ltm', minimum_version='17.1.3', name='BIG-IP')
+        self.assertEqual(app.advisory_count(state='auto_archived'), 0)
+        # Attach big-ip_gtm and upgrade deployed version to 17.1.3.1 in place -> auto-files!
+        app.add_products_to_rule(rid, ['big-ip_gtm'])
+        app.update_rule(rid, 'deployed', 'f5', 'big-ip_ltm\nbig-ip_gtm', minimum_version='17.1.3.1', name='BIG-IP')
+        self.assertEqual([x['id'] for x in app.advisories(state='auto_archived')], ['CVE-2026-42930'])
+        # Downgrading version back to 17.1.3 immediately reopens it into the Inbox.
+        app.update_rule(rid, 'deployed', 'f5', 'big-ip_ltm\nbig-ip_gtm', minimum_version='17.1.3', name='BIG-IP')
+        self.assertEqual(app.advisory_count(state='auto_archived'), 0)
+        # Glob exclusion matches nginx_plus and appears in vendor_products & preview.
+        app.add_rule('exclude', 'f5', 'nginx*', reason='Not deployed', name='NGINX')
+        self.assertEqual(app.preview_rule_products('f5', 'nginx*'), ['nginx_plus'])
+        catalog = {row['product']: row for row in app.vendor_products('f5')}
+        self.assertEqual(catalog['nginx_plus']['matching_rules'][0]['name'], 'NGINX')
+        self.assertEqual(catalog['big-ip_ltm']['matching_rules'][0]['name'], 'BIG-IP')
+
+    def test_legacy_rules_table_migrates_to_support_deployed_and_name(self):
+        with app.database() as db:
+            db.execute('DROP TABLE rules')
+            db.execute('''CREATE TABLE rules (
+                id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('exclude','baseline')),
+                vendor TEXT NOT NULL, product TEXT NOT NULL, branch TEXT,
+                minimum_version TEXT, reason TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1)''')
+            db.execute("INSERT INTO rules(id,kind,vendor,product,reason) VALUES (5,'exclude','acme','widget','old')")
+        app.initialize()
+        rid = app.add_rule('deployed', 'acme', 'router', minimum_version='2.0', name='Core')
+        rules_by_id = {r['id']: r for r in app.rules_list()}
+        self.assertEqual(rules_by_id[5]['product'], 'widget')
+        self.assertEqual(rules_by_id[rid]['kind'], 'deployed')
+        self.assertEqual(rules_by_id[rid]['name'], 'Core')
+
     def test_source_correction_reindexes_pairs_and_preserves_unmapped(self):
         self.sync(advisory())
         self.sync(advisory(matches=[{'vulnerable': True, 'criteria': 'cpe:2.3:a:other:router:*:*:*:*:*:*:*:*'}],
@@ -501,6 +546,12 @@ class CliTest(unittest.TestCase):
         self.assertEqual(item['notes'], 'cli note')
         self._run_cli('set-disposition', 'CVE-2026-1234', 'reopen')
         self.assertEqual(json.loads(self._run_cli('inbox', '--state', 'verified')), [])
+        dep_id = int(self._run_cli('add-rule', 'deployed', 'acme', 'router', '--name', 'Core', '--minimum-version', '17.1.3').strip())
+        self._run_cli('edit-rule', str(dep_id), '--minimum-version', '17.1.3.1')
+        self._run_cli('add-rule-product', str(dep_id), 'switch')
+        updated_rule = json.loads(self._run_cli('rules'))[0]
+        self.assertEqual(updated_rule['minimum_version'], '17.1.3.1')
+        self.assertEqual(updated_rule['patterns'], ['router', 'switch'])
         self.assertIn('Compacted', self._run_cli('compact'))
         self.assertTrue(self._run_cli('export').startswith('CVE,Source,'))
 
