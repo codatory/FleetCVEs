@@ -4,21 +4,24 @@ Stdlib only. Discovery is deliberately loose: providers vary in how they publish
 we probe the mechanisms they actually use and skip anything malformed rather than fail.
 """
 import csv
+import http.client
 import io
+import ipaddress
 import json
 import logging
 import re
 import time
 import xml.etree.ElementTree as ElementTree
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from urllib.error import HTTPError
-from urllib.parse import urljoin
-from urllib.request import Request, urlopen
+from urllib.parse import urljoin, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 log = logging.getLogger(__name__)
 
 # Cisco's CSAF feed sits behind Akamai, which 403s non-curl User-Agents; send curl's to stay reachable.
 _USER_AGENT = 'curl/8.21.0'
+MAX_RESPONSE_BYTES = 50 * 1024 * 1024
 _TIMESTAMP = re.compile(r'\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?')
 _CVE = re.compile(r'CVE-\d{4}-\d{4,}\Z')
 _HEX40 = re.compile(r'[0-9a-fA-F]{40}\Z')
@@ -26,15 +29,51 @@ _ATOM = '{http://www.w3.org/2005/Atom}'
 _SEVERITY_RANK = {'CRITICAL': 4, 'HIGH': 3, 'MEDIUM': 2, 'LOW': 1, 'NONE': 0}
 
 
-def fetch(url, timeout=45, attempts=5):
-    """Fetch one CSAF resource; paced across processes and retried on transient failures."""
+def validate_url(url, *, allow_private_host=None):
+    """Ensure a URL uses http(s) and does not target loopback, link-local, or unauthorized private hosts."""
+    if not isinstance(url, str):
+        raise ValueError('URL must be a string')
+    parsed = urlsplit(url.strip())
+    if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+        raise ValueError(f'Unsupported URL scheme or host: {url}')
+    host = parsed.hostname.lower().rstrip('.')
+    if host in ('localhost', 'localhost.localdomain') or host.endswith('.localhost'):
+        raise ValueError(f'Loopback host is not allowed: {url}')
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return url
+    if address.is_loopback or address.is_link_local or address.is_unspecified or address.is_multicast:
+        raise ValueError(f'Disallowed IP address in URL: {url}')
+    allowed = allow_private_host.lower().rstrip('.') if isinstance(allow_private_host, str) else None
+    if (address.is_private or address.is_reserved) and host != allowed:
+        raise ValueError(f'Private IP address is not allowed: {url}')
+    return url
+
+
+class _SafeRedirectHandler(HTTPRedirectHandler):
+    def __init__(self, allow_private_host=None):
+        self.allow_private_host = allow_private_host
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        validate_url(newurl, allow_private_host=self.allow_private_host)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch(url, timeout=45, attempts=5, max_bytes=MAX_RESPONSE_BYTES, allow_private_host=None):
+    """Fetch one CSAF resource; paced across processes, bounded in size, and retried on transient failures."""
     from fleetcves import _pace  # deferred: fleetcves imports this module
+    validate_url(url, allow_private_host=allow_private_host)
     headers = {'User-Agent': _USER_AGENT}
-    for attempt in range(attempts):
+    opener = build_opener(_SafeRedirectHandler(allow_private_host))
+    for attempt in range(max(1, attempts)):
         try:
             _pace(1.0)
-            with urlopen(Request(url, headers=headers), timeout=timeout) as response:
-                return response.read()
+            with opener.open(Request(url, headers=headers), timeout=timeout) as response:
+                data = response.read(max_bytes + 1)
+                if len(data) > max_bytes:
+                    raise ValueError(f'Response from {url} exceeded {max_bytes} bytes')
+                return data
         except HTTPError as exc:
             if exc.code != 429 and exc.code < 500 or attempt == attempts - 1:
                 raise
@@ -43,7 +82,8 @@ def fetch(url, timeout=45, attempts=5):
                 wait = max(wait, min(120, int(exc.headers['Retry-After'])))
             except (KeyError, TypeError, ValueError):
                 pass
-        except OSError:
+            exc.close()
+        except (OSError, http.client.HTTPException):
             if attempt == attempts - 1:
                 raise
             wait = 5 * 2 ** attempt
@@ -61,11 +101,16 @@ def provider_channels(base_url):
     roots = []
     # urljoin drops the final path segment unless the base URL ends in a slash.
     base_url = base_url if base_url.endswith('/') else base_url + '/'
+    configured_host = urlsplit(base_url).hostname
+    validate_url(base_url, allow_private_host=configured_host)
     for path in ('.well-known/csaf/provider-metadata.json', 'provider-metadata.json'):
+        target = urljoin(base_url, path)
         try:
-            metadata = json.loads(fetch(urljoin(base_url, path)))
+            metadata = json.loads(fetch(target, allow_private_host=configured_host))
         except Exception as exc:
-            log.debug('CSAF provider metadata %s unavailable: %s', urljoin(base_url, path), exc)
+            if isinstance(exc, HTTPError):
+                exc.close()
+            log.debug('CSAF provider metadata %s unavailable: %s', target, exc)
             continue
         if not isinstance(metadata, dict):
             continue
@@ -77,10 +122,16 @@ def provider_channels(base_url):
                 continue
             for key in ('directory_url', 'url'):
                 channel = distribution.get(key)
-                if isinstance(channel, str) and channel.startswith(('http://', 'https://')):
-                    channel = channel if channel.endswith('/') else channel + '/'
-                    if channel not in roots:
-                        roots.append(channel)
+                if not isinstance(channel, str):
+                    continue
+                try:
+                    validate_url(channel, allow_private_host=configured_host)
+                except ValueError as exc:
+                    log.warning('Skipping disallowed CSAF distribution URL %s: %s', channel, exc)
+                    continue
+                channel = channel if channel.endswith('/') else channel + '/'
+                if channel not in roots:
+                    roots.append(channel)
         break
     return roots or [base_url]
 
@@ -120,7 +171,8 @@ def parse_index_txt(text):
 def parse_rolie_index(text):
     """(timestamp|None, href) entries from a ROLIE/Atom index feed."""
     try:
-        root = ElementTree.fromstring(text)
+        # Python 3.11+ uses Expat >= 2.4.1 with built-in entity expansion limits; payload size is bounded in fetch().
+        root = ElementTree.fromstring(text)  # noqa: S314
     except ElementTree.ParseError as exc:
         log.warning('Unparseable ROLIE index: %s', exc)
         return []
@@ -140,12 +192,16 @@ def parse_rolie_index(text):
     return entries
 
 
-def discover_entries(feed_root):
+def discover_entries(feed_root, *, allow_private_host=None):
     """Index entries (timestamp, path) for one feed root, preferring the richest index."""
     for name, parser in (('changes.csv', parse_changes_csv), ('index.txt', parse_index_txt), ('index.xml', parse_rolie_index)):
+        target = urljoin(feed_root, name)
         try:
-            text = fetch(urljoin(feed_root, name)).decode('utf-8', 'replace')
+            validate_url(target, allow_private_host=allow_private_host)
+            text = fetch(target, allow_private_host=allow_private_host).decode('utf-8', 'replace')
         except Exception as exc:
+            if isinstance(exc, HTTPError):
+                exc.close()
             log.debug('CSAF index %s%s unavailable: %s', feed_root, name, exc)
             continue
         entries = parser(text)
@@ -161,7 +217,7 @@ def parse_timestamp(value):
         parsed = datetime.fromisoformat(str(value).strip().replace('Z', '+00:00'))
     except ValueError:
         return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
 def parse_document(payload):
@@ -205,6 +261,8 @@ def cve_ids(document):
         for ident in vulnerability.get('ids') or []:
             if isinstance(ident, str):
                 candidates.append(ident)
+            elif isinstance(ident, dict) and isinstance(ident.get('text'), str):
+                candidates.append(ident['text'])
         for candidate in candidates:
             candidate = candidate.strip()
             if _CVE.fullmatch(candidate) and candidate not in found:
@@ -240,11 +298,12 @@ def _severity_from_score(score, rank):
 
 
 def document_severity(document):
-    """Worst CVSS severity across the document's scores, preferring newer CVSS versions."""
-    best = None
+    """Worst CVSS severity across vulnerabilities, preferring newer CVSS versions per vulnerability."""
+    worst = None
     for vulnerability in document.get('vulnerabilities') or []:
         if not isinstance(vulnerability, dict):
             continue
+        vuln_best = None
         for score in vulnerability.get('scores') or []:
             if not isinstance(score, dict):
                 continue
@@ -257,9 +316,11 @@ def document_severity(document):
                 severity = _severity_from_score(value, rank)
                 if severity is None:
                     continue
-                if best is None or (rank, _SEVERITY_RANK[severity]) > (best[0], best[1]):
-                    best = (rank, _SEVERITY_RANK[severity], severity)
-    return best[2] if best else None
+                if vuln_best is None or (rank, _SEVERITY_RANK[severity]) > (vuln_best[0], vuln_best[1]):
+                    vuln_best = (rank, _SEVERITY_RANK[severity], severity)
+        if vuln_best and (worst is None or vuln_best[1] > worst[0]):
+            worst = (vuln_best[1], vuln_best[2])
+    return worst[1] if worst else None
 
 
 def document_summary(document):

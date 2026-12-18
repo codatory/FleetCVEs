@@ -2,7 +2,7 @@
 
 import unittest
 
-from rules import _version, evaluate
+from rules import _csaf_affected_products, _version, evaluate, evaluate_csaf
 
 
 def cpe(product='widget', version='1.4', vendor='acme'):
@@ -100,6 +100,125 @@ class EvaluateTest(unittest.TestCase):
                                    [rule(5, 'exclude', minimum_version='17.1.3', reason='Older releases retired')]))
         self.assertIsNone(evaluate(advisory(match(cpe(version=huge))),
                                    [rule(3, 'baseline', branch='17.6', minimum_version='17.6.6')]))
+
+    def test_unbounded_range_with_concrete_cpe_version_stays_inbox(self):
+        unbounded = advisory(match(cpe(version='17.6.0'), versionStartIncluding='17.6.0'))
+        baseline = rule(1, 'baseline', branch='17.6', minimum_version='17.6.6')
+        older = rule(2, 'exclude', minimum_version='17.6.6', reason='Older retired')
+        self.assertIsNone(evaluate(unbounded, [baseline]))
+        self.assertIsNone(evaluate(unbounded, [older]))
+
+    def test_non_wildcard_cpe_update_field_stays_inbox_for_version_rules(self):
+        with_update = advisory(match('cpe:2.3:a:acme:widget:17.6:sp9:*:*:*:*:*:*'))
+        baseline = rule(1, 'baseline', branch='17.6', minimum_version='17.6.6')
+        older = rule(2, 'exclude', minimum_version='17.6.6', reason='Older retired')
+        self.assertIsNone(evaluate(with_update, [baseline]))
+        self.assertIsNone(evaluate(with_update, [older]))
+
+    def test_deeply_nested_configurations_stay_inbox_without_recursion_error(self):
+        node = {'operator': 'OR', 'cpeMatch': [match(cpe())]}
+        for _ in range(120):
+            node = {'operator': 'OR', 'children': [node]}
+        self.assertIsNone(evaluate({'configurations': [{'nodes': [node]}]}, [rule(1)]))
+
+
+class EvaluateCsafTest(unittest.TestCase):
+    def _doc(self, vulnerabilities, product_tree=None):
+        if product_tree is None:
+            product_tree = {'branches': [
+                {'name': 'Widget', 'product': {'name': 'Widget', 'product_id': 'w1',
+                    'product_identification_helper': {'cpe': 'cpe:2.3:a:acme:widget:1.0:*:*:*:*:*:*:*'}}},
+                {'name': 'Other', 'product': {'name': 'Other', 'product_id': 'o1',
+                    'product_identification_helper': {'cpe': 'cpe:2.3:a:acme:other:1.0:*:*:*:*:*:*:*'}}},
+            ]}
+        return {'document': {'tracking': {'id': 'ADV-1'}}, 'product_tree': product_tree,
+                'vulnerabilities': vulnerabilities}
+
+    def test_multi_vulnerability_remediations_do_not_bleed_across_vulnerabilities(self):
+        doc = self._doc([
+            {'cve': 'CVE-2026-0001', 'product_status': {'known_affected': ['w1']},
+             'remediations': [{'category': 'vendor_fix', 'fixedVersion': '1.2.4', 'product_ids': ['w1']}]},
+            {'cve': 'CVE-2026-0002', 'product_status': {'known_affected': ['w1']}},
+        ])
+        baseline = rule(3, 'baseline', branch='1.2', minimum_version='1.2.5')
+        self.assertIsNone(evaluate_csaf(doc, [baseline]))
+
+    def test_unparseable_vendor_fix_taints_product_even_with_another_numeric_fix(self):
+        doc = self._doc([{
+            'cve': 'CVE-2026-0001',
+            'product_status': {'known_affected': ['w1']},
+            'remediations': [
+                {'category': 'vendor_fix', 'fixedVersion': '1.2.4', 'product_ids': ['w1']},
+                {'category': 'vendor_fix', 'fixedVersion': '1.3.0-rc1', 'product_ids': ['w1']},
+            ],
+        }])
+        baseline = rule(3, 'baseline', branch='1.2', minimum_version='1.2.5')
+        self.assertIsNone(evaluate_csaf(doc, [baseline]))
+
+    def test_missing_remediation_category_is_not_treated_as_vendor_fix(self):
+        doc = self._doc([{
+            'cve': 'CVE-2026-0001',
+            'product_status': {'known_affected': ['w1']},
+            'remediations': [{'fixedVersion': '1.2.4', 'product_ids': ['w1']}],
+        }])
+        baseline = rule(3, 'baseline', branch='1.2', minimum_version='1.2.5')
+        self.assertIsNone(evaluate_csaf(doc, [baseline]))
+
+    def test_fixed_build_is_accepted_on_vendor_fix_remediation(self):
+        doc = self._doc([{
+            'cve': 'CVE-2026-0001',
+            'product_status': {'known_affected': ['w1']},
+            'remediations': [{'category': 'vendor_fix', 'fixedBuild': '1.2.4', 'product_ids': ['w1']}],
+        }])
+        baseline = rule(3, 'baseline', branch='1.2', minimum_version='1.2.5')
+        self.assertEqual(evaluate_csaf(doc, [baseline])[0], [3])
+
+    def test_under_investigation_and_missing_status_block_auto_archive(self):
+        doc_ui = self._doc([{
+            'cve': 'CVE-2026-0001',
+            'product_status': {'known_affected': ['w1'], 'under_investigation': ['o1']},
+        }])
+        self.assertIsNone(evaluate_csaf(doc_ui, [rule(1)]))
+        doc_partial = self._doc([
+            {'cve': 'CVE-2026-0001', 'product_status': {'known_affected': ['w1']}},
+            {'cve': 'CVE-2026-0002'},
+        ])
+        self.assertIsNone(evaluate_csaf(doc_partial, [rule(1)]))
+
+    def test_product_tree_relationships_and_full_product_names_resolve_component_product(self):
+        tree = {
+            'branches': [
+                {'name': 'AppStream-9', 'product': {'name': 'AppStream-9', 'product_id': 'AppStream-9',
+                    'product_identification_helper': {'cpe': 'cpe:/a:redhat:enterprise_linux:9::appstream'}}},
+                {'name': 'openssl', 'product': {'name': 'openssl', 'product_id': 'openssl-3.0',
+                    'product_identification_helper': {'purl': 'pkg:rpm/redhat/openssl@3.0'}}},
+            ],
+            'full_product_names': [
+                {'name': 'Standalone', 'product_id': 'standalone-1',
+                 'product_identification_helper': {'cpe': 'cpe:2.3:a:acme:standalone:1.0:*:*:*:*:*:*:*'}},
+            ],
+            'relationships': [
+                {'product_reference': 'openssl-3.0', 'relates_to_product_reference': 'AppStream-9',
+                 'full_product_name': {'product_id': 'AppStream-9:openssl-3.0', 'name': 'openssl on AppStream 9'}},
+            ],
+        }
+        doc = self._doc([
+            {'cve': 'CVE-2026-0005', 'product_status': {'known_affected': ['AppStream-9:openssl-3.0', 'standalone-1']}},
+        ], product_tree=tree)
+        pairs = {(e['vendor'], e['product']) for e in _csaf_affected_products(doc)}
+        self.assertEqual(pairs, {('redhat', 'openssl'), ('acme', 'standalone')})
+        # Excluding the OS container must NOT auto-archive an openssl vulnerability.
+        os_rule = rule(1, vendor='redhat', product='enterprise_linux')
+        self.assertIsNone(evaluate_csaf(doc, [os_rule]))
+
+    def test_deeply_nested_csaf_branches_do_not_raise_recursion_error(self):
+        branch = {'name': 'Leaf', 'product': {'name': 'Leaf', 'product_id': 'leaf',
+                  'product_identification_helper': {'cpe': 'cpe:2.3:a:acme:widget:1.0:*:*:*:*:*:*:*'}}}
+        for _ in range(120):
+            branch = {'name': 'Nested', 'branches': [branch]}
+        doc = self._doc([{'cve': 'CVE-2026-0006', 'product_status': {'known_affected': ['leaf']}}],
+                        product_tree={'branches': [branch]})
+        self.assertIsNone(evaluate_csaf(doc, [rule(1)]))
 
 
 if __name__ == '__main__':

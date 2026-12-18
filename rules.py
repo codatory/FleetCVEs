@@ -4,6 +4,7 @@ import re
 
 
 _NUMERIC = re.compile(r"[0-9]+(?:\.[0-9]+)*\Z")
+_MAX_DEPTH = 64
 
 
 def _cpe_parts(criteria):
@@ -59,9 +60,16 @@ def _baseline_covers(match, parts, rule):
     end, end_exclusive = match.get('versionEndIncluding'), match.get('versionEndExcluding')
     if (start and start_exclusive) or (end and end_exclusive):
         return False
-    exact = match.get('version') or parts[5]
-    lower = _version(start or start_exclusive or exact)
-    upper = _version(end or end_exclusive or exact)
+    has_bounds = bool(start or start_exclusive or end or end_exclusive)
+    if has_bounds:
+        # Never fabricate a missing bound from parts[5]; e.g. >=17.6.0 with no upper bound is unbounded.
+        lower = _version(start or start_exclusive)
+        upper = _version(end or end_exclusive)
+    else:
+        if not match.get('version') and parts[6] not in ('*', '-'):
+            return False
+        exact = _version(match.get('version') or parts[5])
+        lower = upper = exact
     # Without an explicit lower bound, an upper-only range may include older branches.
     if lower is None or upper is None or not _branch_contains(lower, branch) or not _branch_contains(upper, branch):
         return False
@@ -77,8 +85,15 @@ def _older_covers(match, parts, rule):
     end, end_exclusive = match.get('versionEndIncluding'), match.get('versionEndExcluding')
     if minimum is None or (start and start_exclusive) or (end and end_exclusive):
         return False
-    lower = _version(start or start_exclusive) if start or start_exclusive else None
-    upper = _version(end or end_exclusive or match.get('version') or parts[5])
+    has_bounds = bool(start or start_exclusive or end or end_exclusive)
+    if has_bounds:
+        lower = _version(start or start_exclusive) if (start or start_exclusive) else None
+        upper = _version(end or end_exclusive)
+    else:
+        if not match.get('version') and parts[6] not in ('*', '-'):
+            return False
+        lower = None
+        upper = _version(match.get('version') or parts[5])
     if upper is None or ((start or start_exclusive) and lower is None) or (lower and _compare(lower, upper) > 0):
         return False
     comparison = _compare(upper, minimum)
@@ -98,8 +113,9 @@ def _vulnerable_matches(cve):
         return None
     matches = []
 
-    def visit(node):
-        if (not isinstance(node, dict) or node.get('operator') not in ('AND', 'OR')
+    def visit(node, depth=0):
+        if (depth > _MAX_DEPTH or not isinstance(node, dict)
+                or node.get('operator') not in ('AND', 'OR')
                 or node.get('negate', False) is not False):
             return False
         entries, children = node.get('cpeMatch', []), node.get('children', [])
@@ -115,7 +131,7 @@ def _vulnerable_matches(cve):
             if parts is None or parts[2] not in ('a', 'o', 'h'):
                 return False
             matches.append((entry, parts))
-        return all(visit(child) for child in children)
+        return all(visit(child, depth + 1) for child in children)
 
     for configuration in configurations:
         if not isinstance(configuration, dict) or not isinstance(configuration.get('nodes'), list) or not configuration['nodes']:
@@ -226,105 +242,119 @@ def _purl_namespace_name(purl):
 
 
 def _csaf_nodes(document):
-    """Product tree nodes indexed by name and product_id (loose: node or nested product object)."""
-    by_name, by_id = {}, {}
+    """Product tree nodes indexed by product_id and name, plus relationship component refs."""
+    by_name, by_id, rel_refs = {}, {}, {}
 
-    def visit(nodes):
-        if not isinstance(nodes, list):
+    def register(node, product_obj=None):
+        product = product_obj if isinstance(product_obj, dict) else (
+            node.get('product') if isinstance(node.get('product'), dict) else {}
+        )
+        name = product.get('name') or node.get('name')
+        ident = product.get('product_id') or node.get('product_id')
+        if isinstance(ident, str) and ident:
+            by_id.setdefault(ident, node)
+        if isinstance(name, str) and name:
+            by_name.setdefault(name, node)
+
+    def visit(nodes, depth=0):
+        if depth > _MAX_DEPTH or not isinstance(nodes, list):
             return
         for node in nodes:
             if not isinstance(node, dict):
                 continue
-            product = node.get('product') if isinstance(node.get('product'), dict) else {}
-            name = node.get('name') or product.get('name')
-            ident = product.get('product_id') or node.get('product_id')
-            if isinstance(name, str) and name:
-                by_name.setdefault(name, node)
-            if isinstance(ident, str) and ident:
-                by_id.setdefault(ident, node)
-            visit(node.get('branches'))
+            register(node)
+            visit(node.get('branches'), depth + 1)
 
     tree = document.get('product_tree')
     if isinstance(tree, dict):
         visit(tree.get('branches'))
+        for full_name in tree.get('full_product_names') or []:
+            if isinstance(full_name, dict):
+                register(full_name, full_name)
+        for rel in tree.get('relationships') or []:
+            if not isinstance(rel, dict):
+                continue
+            full_name = rel.get('full_product_name')
+            if isinstance(full_name, dict):
+                register(full_name, full_name)
+                rel_id = full_name.get('product_id')
+                prod_ref = rel.get('product_reference')
+                if isinstance(rel_id, str) and rel_id and isinstance(prod_ref, str) and prod_ref:
+                    rel_refs.setdefault(rel_id, prod_ref)
     elif isinstance(tree, list):
         visit(tree)
-    return by_name, by_id
+    return by_name, by_id, rel_refs
 
 
-def _csaf_identification(node):
-    """(vendor, product) from a node's product_identification_helper; CPE first, then purl."""
-    product = node.get('product') if isinstance(node.get('product'), dict) else {}
-    helper = node.get('product_identification_helper') or product.get('product_identification_helper')
-    if not isinstance(helper, dict):
-        helper = {}
-    for criteria in _csaf_values(helper.get('cpe')):
-        pair = _csaf_vendor_product(criteria)
-        if pair:
-            return pair
-    for purl in _csaf_values(helper.get('purl')):
-        pair = _purl_namespace_name(purl)
-        if pair:
-            return pair
+def _csaf_identification(node, by_id=None, rel_refs=None):
+    """(vendor, product) from a node's product_identification_helper; follows relationship product_reference."""
+    seen = set()
+    current = node
+    while isinstance(current, dict):
+        product = current.get('product') if isinstance(current.get('product'), dict) else {}
+        helper = current.get('product_identification_helper') or product.get('product_identification_helper')
+        if isinstance(helper, dict):
+            for criteria in _csaf_values(helper.get('cpe')):
+                pair = _csaf_vendor_product(criteria)
+                if pair:
+                    return pair
+            for purl in _csaf_values(helper.get('purl')):
+                pair = _purl_namespace_name(purl)
+                if pair:
+                    return pair
+        ident = product.get('product_id') or current.get('product_id')
+        if not (by_id and rel_refs and isinstance(ident, str) and ident in rel_refs and ident not in seen):
+            break
+        seen.add(ident)
+        current = by_id.get(rel_refs[ident])
     return None
 
 
 def _csaf_resolve(value, by_name, by_id):
-    """Locate the product-tree node a product_status reference points at.
+    """Locate the product-tree node a product_status reference points at (product_id first, then name)."""
+    return by_id.get(value) or by_name.get(value)
 
-    Tries an exact name, then an exact product_id, then the segment before the first
-    colon (some providers, e.g. Red Hat, reference ``product_id:suffix`` composites).
-    Returns the node or None.
+
+def _csaf_vuln_remediation_fixes(vulnerability):
+    """Map product_id to numeric vendor_fix version tuples for one vulnerability.
+
+    A None sentinel in the set marks an unparseable or missing vendor_fix version so it
+    cannot be silently ignored when another remediation exists for the same product.
     """
-    node = by_name.get(value) or by_id.get(value)
-    if node is not None:
-        return node
-    head = value.split(':', 1)[0]
-    if head != value:
-        return by_name.get(head) or by_id.get(head)
-    return None
-
-
-def _csaf_remediation_fixes(document):
-    """Map product_id to the numeric vendor_fix fixedVersion strings it declares."""
     fixes = {}
-    vulnerabilities = document.get('vulnerabilities')
-    for vulnerability in vulnerabilities if isinstance(vulnerabilities, list) else []:
-        if not isinstance(vulnerability, dict):
+    for remediation in vulnerability.get('remediations') or []:
+        if not isinstance(remediation, dict):
             continue
-        for remediation in vulnerability.get('remediations') or []:
-            if not isinstance(remediation, dict):
-                continue
-            category = remediation.get('category')
-            if category is not None and category != 'vendor_fix':
-                continue
-            fixed = remediation.get('fixedVersion')
-            if not isinstance(fixed, str) or _version(fixed) is None:
-                continue
-            referenced = _csaf_values(remediation.get('product_ids'))
-            if isinstance(remediation.get('product_id'), str):
-                referenced.append(remediation['product_id'])
-            for ident in referenced:
-                fixes.setdefault(ident, set()).add(fixed)
+        if remediation.get('category') != 'vendor_fix':
+            continue
+        referenced = _csaf_values(remediation.get('product_ids'))
+        if isinstance(remediation.get('product_id'), str):
+            referenced.append(remediation['product_id'])
+        if not referenced:
+            continue
+        raw_fixed = remediation.get('fixedVersion') or remediation.get('fixedBuild')
+        parsed = _version(raw_fixed) if isinstance(raw_fixed, str) else None
+        for ident in referenced:
+            fixes.setdefault(ident, set()).add(parsed)
     return fixes
 
 
 def _csaf_affected_products(document):
-    """Known-affected products as {vendor, product, fixed} entries.
+    """Potentially affected products as {vendor, product, fixed} entries.
 
-    vendor/product are None when no rule-matchable identification exists (the advisory
-    then cannot be auto-filed). fixed is the single numeric vendor_fix version tuple the
-    product's remediations declare, or None when fixed-version inference is not safe.
+    vendor/product are None when no rule-matchable identification exists or a vulnerability
+    lacks clear affected-product mapping (the advisory then cannot be auto-filed). fixed is
+    the single unambiguous numeric vendor_fix version tuple for that vulnerability/product,
+    or None when fixed-version inference is not safe.
     """
     if not isinstance(document, dict):
         return []
-    by_name, by_id = _csaf_nodes(document)
+    by_name, by_id, rel_refs = _csaf_nodes(document)
     if not by_name and not by_id:
         return []
     vulnerabilities = document.get('vulnerabilities')
-    if not isinstance(vulnerabilities, list):
+    if not isinstance(vulnerabilities, list) or not vulnerabilities:
         return []
-    fixes = _csaf_remediation_fixes(document)
     entries, seen = [], set()
 
     def add(vendor, product, fixed):
@@ -335,23 +365,41 @@ def _csaf_affected_products(document):
 
     for vulnerability in vulnerabilities:
         if not isinstance(vulnerability, dict):
+            add(None, None, None)
             continue
         status = vulnerability.get('product_status')
-        names = status.get('known_affected') if isinstance(status, dict) else None
-        for name in _csaf_values(names):
+        if not isinstance(status, dict):
+            add(None, None, None)
+            continue
+        fixes = _csaf_vuln_remediation_fixes(vulnerability)
+        affected_refs = []
+        for status_key in ('known_affected', 'first_affected', 'last_affected'):
+            for name in _csaf_values(status.get(status_key)):
+                affected_refs.append((name, True))
+        for name in _csaf_values(status.get('under_investigation')):
+            # Under investigation products can never be auto-filed by fixed-version inference.
+            affected_refs.append((name, False))
+        if not affected_refs:
+            add(None, None, None)
+            continue
+        for name, allow_fix_inference in affected_refs:
             node = _csaf_resolve(name, by_name, by_id)
             if node is None:
                 add(None, None, None)
                 continue
-            ident = _csaf_identification(node)
+            ident = _csaf_identification(node, by_id, rel_refs)
             vendor, product = ident if ident else (None, None)
             product_obj = node.get('product') if isinstance(node.get('product'), dict) else {}
             product_id = product_obj.get('product_id') or node.get('product_id')
             fixed = None
-            if isinstance(product_id, str) and product_id in fixes:
-                versions = {_version(value) for value in fixes[product_id]}
-                if len(versions) == 1:
-                    fixed = versions.pop()
+            if allow_fix_inference:
+                versions = set()
+                if name in fixes:
+                    versions.update(fixes[name])
+                if isinstance(product_id, str) and product_id in fixes:
+                    versions.update(fixes[product_id])
+                if len(versions) == 1 and None not in versions:
+                    fixed = next(iter(versions))
             add(vendor, product, fixed)
     return entries
 

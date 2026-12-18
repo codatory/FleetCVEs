@@ -1,10 +1,13 @@
 """End-to-end advisory store tests using NVD-shaped fixtures, without live requests."""
 import csv
+import http.client
 import io
 import json
+import sys
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
@@ -89,7 +92,7 @@ class AdvisoryTest(unittest.TestCase):
         self.assertEqual(app.advisory_count(state='all'), 2)
 
     def test_completed_update_window_is_not_replayed_after_failure(self):
-        original = (app.datetime.now(app.timezone.utc) - app.timedelta(days=250)).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+        original = (app.datetime.now(app.UTC) - app.timedelta(days=250)).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
         with app.database() as db:
             db.execute("INSERT INTO metadata VALUES ('advisory_cursor', ?)", (original,))
         starts = []
@@ -286,18 +289,49 @@ class AdvisoryTest(unittest.TestCase):
         self.assertEqual(urlopen_mock.call_count, 3)
 
     def test_request_fails_fast_on_persistent_client_errors(self):
-        with patch.object(app, 'urlopen', side_effect=HTTPError('https://nvd.test', 400, 'Bad Request', {}, None)) as urlopen_mock, patch('time.sleep'):
+        err = HTTPError('https://nvd.test', 400, 'Bad Request', {}, io.BytesIO())
+        with patch.object(app, 'urlopen', side_effect=err) as urlopen_mock, patch('time.sleep'):
             with self.assertRaises(HTTPError):
                 app.request('cves/2.0', {})
+        err.close()
         self.assertEqual(urlopen_mock.call_count, 1)
 
     def test_request_honours_retry_after_on_rate_limits(self):
         page = {'vulnerabilities': [], 'totalResults': 0}
-        throttled = HTTPError('https://nvd.test', 429, 'Too Many Requests', {'Retry-After': '30'}, None)
+        throttled = HTTPError('https://nvd.test', 429, 'Too Many Requests', {'Retry-After': '30'}, io.BytesIO())
         with patch.object(app, 'urlopen', side_effect=[throttled, io.StringIO(json.dumps(page))]) as urlopen_mock, patch('time.sleep') as sleep_mock:
             self.assertEqual(app.request('cves/2.0', {}), page)
         self.assertEqual(urlopen_mock.call_count, 2)
         self.assertTrue(any(call.args[0] >= 30 for call in sleep_mock.call_args_list))
+
+    def test_request_retries_incomplete_read_and_caps_response_size(self):
+        page = {'vulnerabilities': [], 'totalResults': 0}
+        with patch.object(app, 'urlopen', side_effect=[http.client.IncompleteRead(b'x'), io.StringIO(json.dumps(page))]) as urlopen_mock, patch('time.sleep'):
+            self.assertEqual(app.request('cves/2.0', {}), page)
+        self.assertEqual(urlopen_mock.call_count, 2)
+        with patch.object(app.csaf, 'MAX_RESPONSE_BYTES', 10), \
+                patch.object(app, 'urlopen', return_value=io.StringIO('01234567890')), patch('time.sleep'):
+            with self.assertRaisesRegex(ValueError, 'exceeded'):
+                app.request('cves/2.0', {})
+
+    def test_baseline_rule_validation_rejects_non_numeric_or_mismatched_branch(self):
+        with self.assertRaises(ValueError):
+            app.add_rule('baseline', 'acme', 'router', branch='17.6a', minimum_version='17.6.1')
+        with self.assertRaises(ValueError):
+            app.add_rule('baseline', 'acme', 'router', branch='17.6', minimum_version='18.0.1')
+        with self.assertRaises(ValueError):
+            app.add_rule('baseline', 'acme', 'router', branch='17.6', minimum_version='bad')
+
+    def test_search_escapes_sql_like_wildcards(self):
+        self.sync(advisory('CVE-2026-0001', description='100% cpu usage in ios_xe'),
+                  advisory('CVE-2026-0002', description='1000 cpu usage in iosAxe'))
+        self.assertEqual([r['id'] for r in app.advisories(search='100%')], ['CVE-2026-0001'])
+        self.assertEqual([r['id'] for r in app.advisories(search='ios_xe')], ['CVE-2026-0001'])
+
+    def test_initialize_enables_sqlite_wal_mode(self):
+        with app.database() as db:
+            mode = db.execute('PRAGMA journal_mode').fetchone()[0]
+        self.assertEqual(mode.lower(), 'wal')
 
     def test_pace_serializes_with_a_wall_clock_timestamp_file(self):
         path = app.DB_PATH.parent / f'{app.DB_PATH.name}.throttle'
@@ -346,6 +380,38 @@ class PresentationTest(unittest.TestCase):
     def test_unparseable_dates_render_verbatim_instead_of_raising(self):
         self.assertEqual(web.readable_date('not-a-date'), 'not-a-date')
         self.assertEqual(web.readable_date(None), '—')
+
+
+class CliTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.db_file = str(Path(self.temp.name) / 'cli.sqlite3')
+        original = app.DB_PATH
+        self.addCleanup(setattr, app, 'DB_PATH', original)
+
+    def _run_cli(self, *argv):
+        buf = io.StringIO()
+        with patch.object(sys, 'argv', ['fleetcves', '--db', self.db_file, *argv]), redirect_stdout(buf):
+            app.main()
+        return buf.getvalue()
+
+    def test_cli_sync_exits_nonzero_when_any_source_fails(self):
+        with patch.object(app, 'sync_all', return_value=[{'source': 'nvd', 'count': 0, 'failed': 0, 'error': 'boom'}]):
+            with self.assertRaises(SystemExit) as ctx:
+                self._run_cli('sync')
+        self.assertEqual(ctx.exception.code, 1)
+
+    def test_cli_coverage_rules_and_export_subcommands(self):
+        self._run_cli('add-coverage', 'cisco')
+        self.assertEqual(json.loads(self._run_cli('coverage')), [{'vendor': 'cisco'}])
+        rule_id = int(self._run_cli('add-rule', 'exclude', 'cisco', 'unused', '--reason', 'Retired').strip())
+        self.assertEqual(len(json.loads(self._run_cli('rules'))), 1)
+        self._run_cli('disable-rule', str(rule_id))
+        self.assertEqual(json.loads(self._run_cli('rules'))[0]['enabled'], 0)
+        self._run_cli('delete-rule', str(rule_id))
+        self.assertEqual(json.loads(self._run_cli('rules')), [])
+        self.assertTrue(self._run_cli('export').startswith('CVE,Source,'))
 
 
 if __name__ == '__main__':

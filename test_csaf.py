@@ -1,15 +1,21 @@
 """End-to-end CSAF provider tests using fixture feeds and documents, without live requests."""
+import http.client
+import io
 import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError
 
 import csaf
 import fleetcves as app
 
 FEED = 'https://csaf.test/feed/'
+
+
+def http_error(url, code=404, msg='Not Found', headers=None):
+    return HTTPError(url, code, msg, headers or {}, io.BytesIO())
 
 
 def changes_csv(rows):
@@ -87,26 +93,26 @@ class CsafTest(unittest.TestCase):
         def fetch(url, **kwargs):
             if url.endswith('provider-metadata.json'):
                 if metadata == 'missing':
-                    raise HTTPError(url, 404, 'Not Found', {}, None)
+                    raise http_error(url)
                 return json.dumps(metadata).encode() if not isinstance(metadata, bytes) else metadata
             if url.endswith('changes.csv'):
                 if changes is None:
-                    raise HTTPError(url, 404, 'Not Found', {}, None)
+                    raise http_error(url)
                 return changes
             if url.endswith('index.txt'):
                 if txt is None:
-                    raise HTTPError(url, 404, 'Not Found', {}, None)
+                    raise http_error(url)
                 return txt
             if url.endswith('index.xml'):
                 if rolie is None:
-                    raise HTTPError(url, 404, 'Not Found', {}, None)
+                    raise http_error(url)
                 return rolie
             for target, payload in (documents or {}).items():
                 if url == target:
                     if isinstance(payload, Exception):
                         raise payload
                     return json.dumps(payload).encode() if not isinstance(payload, bytes) else payload
-            raise HTTPError(url, 404, 'Not Found', {}, None)
+            raise http_error(url)
         return fetch
 
     def sync_provider(self, provider):
@@ -237,7 +243,7 @@ class CsafTest(unittest.TestCase):
                 return changes
             if url == 'https://alt.test/csaf/2026/doc.json':
                 return json.dumps(document).encode()
-            raise HTTPError(url, 404, 'Not Found', {}, None)
+            raise http_error(url)
 
         with patch.object(csaf, 'fetch', fetch):
             self.assertEqual(self.sync_provider(provider), (1, 1, 0))
@@ -257,7 +263,7 @@ class CsafTest(unittest.TestCase):
 
         def fetch(url, **kwargs):
             if url.startswith('https://bad.test/'):
-                raise HTTPError(url, 404, 'Not Found', {}, None)
+                raise http_error(url)
             return self.fake_fetch(changes=changes_csv([('2026-01-02T00:00:00+00:00', '2026/doc.json')]),
                                    documents={'https://good.test/feed/2026/doc.json': document})(url, **kwargs)
 
@@ -441,6 +447,169 @@ class CsafTest(unittest.TestCase):
         app.remove_csaf_provider(provider['id'])
         self.assertEqual(app.advisories(state='all')[0]['id'], 'RHSA-2026:0001')
         self.assertIsNone(app.rows('SELECT provider_id FROM csaf_documents')[0]['provider_id'])
+
+    def test_multi_cve_csaf_enriches_every_cve_and_reconcile_never_deletes_nvd_cves(self):
+        provider = self.add_provider()
+        with patch.object(app, 'request', return_value={
+            'vulnerabilities': [{'cve': nvd_cve('CVE-2026-0001')}, {'cve': nvd_cve('CVE-2026-0002')}],
+            'totalResults': 2,
+        }):
+            app.sync_advisories()
+        doc = csaf_document(tracking_id='RHSA-2026:9001', cve='CVE-2026-0001')
+        doc['vulnerabilities'].append({'cve': 'CVE-2026-0002', 'product_status': {'known_affected': ['Widget Pro']}})
+        app.ingest_csaf_document(doc, provider, FEED + 'multi.json')
+        self.assertEqual(app.reconcile_csaf(), 0)
+        items = {item['id']: item for item in app.advisories(state='all')}
+        self.assertEqual(set(items), {'CVE-2026-0001', 'CVE-2026-0002'})
+        self.assertEqual(items['CVE-2026-0001']['sources'], 'nvd,csaf')
+        self.assertEqual(items['CVE-2026-0002']['sources'], 'nvd,csaf')
+        self.assertEqual(app.csaf_details('CVE-2026-0001')[0]['tracking_id'], 'RHSA-2026:9001')
+        self.assertEqual(app.csaf_details('CVE-2026-0002')[0]['tracking_id'], 'RHSA-2026:9001')
+
+    def test_multi_cve_csaf_links_second_cve_when_it_arrives_later(self):
+        provider = self.add_provider()
+        with patch.object(app, 'request', return_value={'vulnerabilities': [{'cve': nvd_cve('CVE-2026-0001')}], 'totalResults': 1}):
+            app.sync_advisories()
+        doc = csaf_document(tracking_id='RHSA-2026:9002', cve='CVE-2026-0001')
+        doc['vulnerabilities'].append({'cve': 'CVE-2026-0002', 'product_status': {'known_affected': ['Widget Pro']}})
+        app.ingest_csaf_document(doc, provider, FEED + 'multi2.json')
+        with patch.object(app, 'request', return_value={'vulnerabilities': [{'cve': nvd_cve('CVE-2026-0002')}], 'totalResults': 1}):
+            app.sync_advisories()
+        self.assertEqual(app.reconcile_csaf(), 1)
+        items = {item['id']: item for item in app.advisories(state='all')}
+        self.assertEqual(set(items), {'CVE-2026-0001', 'CVE-2026-0002'})
+        self.assertEqual(items['CVE-2026-0002']['sources'], 'nvd,csaf')
+        self.assertEqual(app.csaf_details('CVE-2026-0002')[0]['tracking_id'], 'RHSA-2026:9002')
+
+    def test_merging_verified_csaf_record_onto_auto_archived_nvd_keeps_it_in_inbox(self):
+        provider = self.add_provider()
+        app.add_rule('exclude', 'acme', 'widget_pro', reason='Not deployed')
+        with patch.object(app, 'request', return_value={'vulnerabilities': [{'cve': nvd_cve('CVE-2026-0001')}], 'totalResults': 1}):
+            app.sync_advisories()
+        self.assertEqual(app.advisory_count(state='auto_archived'), 1)
+        doc = csaf_document(tracking_id='RHSA-2026:7777', cve='CVE-2026-0001')
+        raw = json.dumps(doc)
+        with app.database() as db:
+            db.execute("INSERT INTO cves(id,description,raw,sources) VALUES ('RHSA-2026:7777','desc',?,'csaf')", (raw,))
+            db.execute("INSERT INTO csaf_documents(tracking_id,provider_id,cve_id,cve_ids,raw) VALUES ('RHSA-2026:7777',?,'RHSA-2026:7777','[\"CVE-2026-0001\"]',?)",
+                       (provider['id'], raw))
+            db.execute("INSERT INTO csaf_document_cves(tracking_id,cve_id) VALUES ('RHSA-2026:7777','RHSA-2026:7777')")
+        app.set_disposition('RHSA-2026:7777', 'verified')
+        app.reconcile_csaf()
+        inbox = app.advisories(state='inbox')
+        self.assertEqual([item['id'] for item in inbox], ['CVE-2026-0001'])
+        self.assertEqual(inbox[0]['disposition'], 'verified')
+        self.assertIsNone(inbox[0]['rule_ids'])
+        self.assertEqual(app.advisory_count(state='auto_archived'), 0)
+
+    def test_csaf_tracking_id_collision_with_nvd_cve_does_not_overwrite_nvd(self):
+        provider = self.add_provider()
+        with patch.object(app, 'request', return_value={'vulnerabilities': [{'cve': nvd_cve('CVE-2026-0001')}], 'totalResults': 1}):
+            app.sync_advisories()
+        doc = csaf_document(tracking_id='CVE-2026-0001', cve='', summary='CSAF summary')
+        doc['vulnerabilities'] = []
+        app.ingest_csaf_document(doc, provider, FEED + 'cve.json')
+        item = app.advisories(state='all')[0]
+        self.assertEqual(item['description'], 'An NVD advisory')
+        self.assertEqual(item['sources'], 'nvd,csaf')
+        self.assertIn('configurations', app.advisory_detail('CVE-2026-0001'))
+
+    def test_permanent_malformed_doc_advances_checkpoint_and_updates_last_sync_at(self):
+        provider = self.add_provider(poll_interval=3600)
+        changes = changes_csv([('2026-01-02T00:00:00+00:00', 'good.json'),
+                               ('2026-01-02T00:00:00+00:00', 'broken.json')])
+        docs = {FEED + 'good.json': csaf_document(), FEED + 'broken.json': b'{not json'}
+        with patch.object(csaf, 'fetch', self.fake_fetch(changes=changes, documents=docs)):
+            self.assertEqual(self.sync_provider(provider), (2, 1, 1))
+        updated = app.csaf_providers()[0]
+        self.assertIsNotNone(updated['last_sync_at'])
+        self.assertIsNotNone(updated['checkpoint'])
+        self.assertFalse(app._provider_due(updated))
+
+    def test_transient_fetch_failure_keeps_checkpoint_but_respects_poll_interval(self):
+        provider = self.add_provider(poll_interval=3600)
+        changes = changes_csv([('2026-01-02T00:00:00+00:00', 'down.json')])
+        with patch.object(csaf, 'fetch', self.fake_fetch(changes=changes, documents={FEED + 'down.json': OSError('timeout')})):
+            self.assertEqual(self.sync_provider(provider), (1, 0, 1))
+        updated = app.csaf_providers()[0]
+        self.assertIsNotNone(updated['last_sync_at'])
+        self.assertIsNone(updated['checkpoint'])
+        self.assertFalse(app._provider_due(updated))
+
+    def test_disallowed_schemes_and_loopback_urls_are_rejected(self):
+        for bad in ('file:///etc/hosts', 'data:application/json,{}', 'ftp://csaf.test/',
+                    'http://127.0.0.1:8080/', 'http://localhost/csaf/', 'http://169.254.169.254/latest/'):
+            with self.assertRaises(ValueError):
+                csaf.validate_url(bad)
+        # Private RFC1918 host is rejected unless explicitly matching configured provider host.
+        with self.assertRaises(ValueError):
+            csaf.validate_url('https://10.0.0.5/csaf/')
+        self.assertEqual(csaf.validate_url('https://10.0.0.5/csaf/', allow_private_host='10.0.0.5'),
+                         'https://10.0.0.5/csaf/')
+        with self.assertRaises(ValueError):
+            app.add_csaf_provider('http://127.0.0.1:8080/csaf/')
+        # Malicious index entries pointing to file:// or loopback must be blocked before fetch.
+        provider = self.add_provider()
+        called = []
+        base_fetch = self.fake_fetch(txt=b'file:///etc/hosts\nhttp://127.0.0.1:8080/secret.json\n')
+        def spy_fetch(url, **kwargs):
+            called.append(url)
+            return base_fetch(url, **kwargs)
+        with patch.object(csaf, 'fetch', spy_fetch):
+            self.assertEqual(self.sync_provider(provider), (2, 0, 2))
+        self.assertFalse(any(u.startswith('file:') or '127.0.0.1' in u for u in called))
+
+
+class CsafUnitTest(unittest.TestCase):
+    def test_fetch_enforces_size_limit_and_retries_incomplete_read(self):
+        class FakeResponse:
+            def __init__(self, data):
+                self._buf = io.BytesIO(data)
+            def read(self, n=-1):
+                return self._buf.read(n)
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        opener = MagicMock()
+        opener.open.side_effect = [http.client.IncompleteRead(b'part'), FakeResponse(b'ok')]
+        with patch.object(csaf, 'build_opener', return_value=opener), \
+                patch('fleetcves._pace'), patch('time.sleep'):
+            self.assertEqual(csaf.fetch('https://csaf.test/doc.json'), b'ok')
+        self.assertEqual(opener.open.call_count, 2)
+
+        opener.open.side_effect = [FakeResponse(b'0123456789')]
+        with patch.object(csaf, 'build_opener', return_value=opener), \
+                patch('fleetcves._pace'):
+            with self.assertRaisesRegex(ValueError, 'exceeded'):
+                csaf.fetch('https://csaf.test/huge.json', max_bytes=5)
+
+    def test_document_severity_prefers_worst_across_vulnerabilities(self):
+        doc = {'vulnerabilities': [
+            {'scores': [{'cvss_v3': {'version': '3.1', 'baseScore': 9.8, 'baseSeverity': 'CRITICAL'}}]},
+            {'scores': [{'cvss_v4': {'version': '4.0', 'baseScore': 2.0, 'baseSeverity': 'LOW'}}]},
+        ]}
+        self.assertEqual(csaf.document_severity(doc), 'CRITICAL')
+        v2_doc = {'vulnerabilities': [{'scores': [{'cvss_v2': {'version': '2.0', 'baseScore': 7.5}}]}]}
+        self.assertEqual(csaf.document_severity(v2_doc), 'HIGH')
+
+    def test_cve_ids_extracts_csaf_2_0_id_objects(self):
+        doc = {'vulnerabilities': [
+            {'cve': ['CVE-2026-0001', {'cve': 'CVE-2026-0002'}],
+             'ids': [{'system_name': 'NVD', 'text': 'CVE-2026-0003'}, 'not-a-cve']},
+        ]}
+        self.assertEqual(csaf.cve_ids(doc), ['CVE-2026-0001', 'CVE-2026-0002', 'CVE-2026-0003'])
+
+    def test_parsers_handle_headers_sha1_and_malformed_rolie(self):
+        sha1 = 'a' * 40
+        csv_text = f'path,timestamp,sha1\n"2026/a.json","2026-01-01T00:00:00Z","{sha1}"\n"{sha1}","2026-01-01T00:00:00Z"\n'
+        self.assertEqual(csaf.parse_changes_csv(csv_text), [('2026-01-01T00:00:00Z', '2026/a.json')])
+        self.assertEqual(csaf.parse_rolie_index('<not xml'), [])
+        doc = {'document': {'references': [{'url': 'javascript:alert(1)'}, {'url': 'https://vendor.test/a'}]},
+               'vulnerabilities': [{'remediations': [{'category': 'vendor_fix', 'fixedBuild': '2.0', 'url': 'https://vendor.test/fix'}]}]}
+        self.assertEqual(csaf.document_references(doc), ['https://vendor.test/a'])
+        self.assertEqual(csaf.document_remediations(doc)[0]['fixed_version'], '2.0')
 
 
 if __name__ == '__main__':

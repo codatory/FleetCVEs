@@ -1,0 +1,112 @@
+"""HTTP API and localhost security tests for web.py."""
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+import fleetcves as app
+import web
+
+
+def _nvd_cve(ident='CVE-2026-1234'):
+    return {
+        'id': ident,
+        'lastModified': '2026-01-01T00:00:00.000Z',
+        'published': '2026-01-01T00:00:00.000Z',
+        'descriptions': [{'lang': 'en', 'value': 'An API test issue'}],
+        'metrics': {'cvssMetricV31': [{'cvssData': {'baseSeverity': 'HIGH'}}]},
+        'configurations': [{'nodes': [{'operator': 'OR', 'cpeMatch': [
+            {'vulnerable': True, 'criteria': 'cpe:2.3:o:acme:router:*:*:*:*:*:*:*:*'},
+        ]}]}],
+    }
+
+
+class WebApiTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        original = app.DB_PATH
+        app.DB_PATH = Path(self.temp.name) / 'web.db'
+        self.addCleanup(setattr, app, 'DB_PATH', original)
+        app.initialize()
+        self.client = TestClient(web.app, base_url='http://127.0.0.1:8080')
+        self.addCleanup(self.client.close)
+
+    def _seed(self, *cves):
+        with patch.object(app, 'request', return_value={'vulnerabilities': [{'cve': c} for c in cves], 'totalResults': len(cves)}):
+            app.sync_advisories()
+
+    def test_host_and_origin_guards_block_dns_rebinding_and_cross_site_csrf(self):
+        self.assertEqual(self.client.get('/api/advisories').status_code, 200)
+        self.assertEqual(self.client.get('/api/advisories', headers={'Host': 'evil.example:8080'}).status_code, 403)
+        self.assertEqual(self.client.get('/api/advisories', headers={'Host': 'localhost:8080'}).status_code, 200)
+        self.assertEqual(self.client.get('/api/advisories', headers={'Host': '[::1]:8080'}).status_code, 200)
+        self.assertEqual(self.client.post('/api/sync', headers={'Origin': 'https://evil.example'}).status_code, 403)
+        self.assertEqual(self.client.post('/api/sync', headers={'Sec-Fetch-Site': 'cross-site'}).status_code, 403)
+        self.assertEqual(
+            self.client.post('/api/coverage', json={'vendor': 'cisco'}, headers={'Origin': 'https://evil.example'}).status_code,
+            403,
+        )
+        # Same-origin local browser and curl (no Origin) are permitted.
+        self.assertEqual(
+            self.client.post('/api/coverage', json={'vendor': 'cisco'}, headers={'Origin': 'http://127.0.0.1:8080'}).status_code,
+            201,
+        )
+
+    def test_advisory_notes_disposition_and_status_codes(self):
+        self._seed(_nvd_cve())
+        self.assertEqual(self.client.get('/api/advisories/count').json(), {'total': 1})
+        self.assertEqual(self.client.get('/api/advisories/CVE-2026-1234').status_code, 200)
+        self.assertEqual(self.client.get('/api/advisories/CVE-9999-0000').status_code, 404)
+        self.assertEqual(self.client.put('/api/advisories/CVE-2026-1234/notes', json={'notes': 'triaged'}).status_code, 200)
+        self.assertEqual(self.client.put('/api/advisories/CVE-9999-0000/notes', json={'notes': 'x'}).status_code, 404)
+        self.assertEqual(self.client.put('/api/advisories/CVE-2026-1234/disposition', json={'disposition': 'verified'}).status_code, 200)
+        self.assertEqual(self.client.put('/api/advisories/CVE-2026-1234/disposition', json={'disposition': 'bogus'}).status_code, 400)
+        items = self.client.get('/api/advisories?state=verified').json()
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]['notes'], 'triaged')
+        self.assertEqual(self.client.get('/api/advisories/CVE-2026-1234/csaf').json(), [])
+
+    def test_rules_coverage_and_csaf_provider_crud(self):
+        self.assertEqual(self.client.post('/api/coverage', json={'vendor': 'acme'}).status_code, 201)
+        self.assertEqual(self.client.get('/api/coverage').json(), [{'vendor': 'acme'}])
+        self.assertEqual(self.client.delete('/api/coverage/acme').status_code, 200)
+
+        created = self.client.post('/api/rules', json={
+            'kind': 'exclude', 'vendor': 'acme', 'product': 'router', 'reason': 'Not deployed',
+        })
+        self.assertEqual(created.status_code, 201)
+        rule_id = created.json()['id']
+        self.assertEqual(self.client.put(f'/api/rules/{rule_id}/enabled', json={'enabled': False}).status_code, 200)
+        self.assertEqual(self.client.delete(f'/api/rules/{rule_id}').status_code, 200)
+        self.assertEqual(self.client.delete(f'/api/rules/{rule_id}').status_code, 404)
+
+        resp = self.client.post('/api/csaf-providers', json={'base_url': 'https://csaf.test/feed/'})
+        self.assertEqual(resp.status_code, 201)
+        # Duplicate provider returns 409 Conflict; loopback URL returns 400.
+        self.assertEqual(self.client.post('/api/csaf-providers', json={'base_url': 'https://csaf.test/feed/'}).status_code, 409)
+        self.assertEqual(self.client.post('/api/csaf-providers', json={'base_url': 'http://127.0.0.1:8080/'}).status_code, 400)
+        pid = self.client.get('/api/csaf-providers').json()[0]['id']
+        self.assertEqual(self.client.put(f'/api/csaf-providers/{pid}/enabled', json={'enabled': False}).status_code, 200)
+        self.assertEqual(self.client.delete(f'/api/csaf-providers/{pid}').status_code, 200)
+        self.assertEqual(self.client.delete(f'/api/csaf-providers/{pid}').status_code, 404)
+
+    def test_streaming_csv_export_and_filter_validation(self):
+        self._seed(_nvd_cve())
+        resp = self.client.get('/api/export.csv?state=all')
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn('text/csv', resp.headers['content-type'])
+        self.assertIn('attachment; filename="advisories.csv"', resp.headers['content-disposition'])
+        self.assertIn('CVE-2026-1234', resp.text)
+        self.assertEqual(self.client.get('/api/export?state=invalid').status_code, 400)
+
+    def test_sync_status_endpoint(self):
+        resp = self.client.get('/api/sync')
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn('state', resp.json())
+
+
+if __name__ == '__main__':
+    unittest.main()

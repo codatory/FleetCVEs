@@ -4,7 +4,7 @@ A small local advisory inbox backed by NVD and optional CSAF provider feeds, SQL
 
 ## Quick start
 
-Python 3.11+:
+Python 3.11+ on Linux/macOS (uses POSIX `fcntl` locking):
 
 ```bash
 python -m venv .venv
@@ -13,7 +13,7 @@ pip install -e .
 fleetcves serve
 ```
 
-Open <http://127.0.0.1:8080>. The first sync imports the NVD CVE collection and can take a long time without a key; later syncs use modification windows. Sync progress and errors appear in the UI and in `<database path>.log` (by default `fleetcves.sqlite3.log`), as well as stderr. Run `fleetcves sync` independently from cron/systemd or another scheduler. The local server runs periodic syncs. It binds **localhost only** and has **no authentication**: do not expose it on a network without adding access control.
+Open <http://127.0.0.1:8080>. The first sync imports the NVD CVE collection and can take a long time without a key; later syncs use modification windows. Sync progress and errors appear in the UI and in rotating `<database path>.log` files (by default `fleetcves.sqlite3.log`), as well as stderr. Run `fleetcves sync` independently from cron/systemd or another scheduler; it forces all enabled sources and exits non-zero if any source fails. The local server runs periodic syncs (hourly for NVD, per-provider `poll_interval` defaulting to 6 hours for CSAF). It binds **localhost only**, rejects non-local `Host` headers and cross-site `Origin`/`Sec-Fetch-Site` mutations to mitigate DNS rebinding and CSRF, and has **no authentication**: do not expose it on a network without adding access control.
 
 ## Coverage and decisions
 
@@ -49,11 +49,11 @@ Point a provider at a CSAF feed root. Discovery is deliberately loose: FleetCVEs
 - **F5 SIRT** — `https://f5sirt.f5.com/csaf/`. Two caveats today. (1) The endpoint serves an **incomplete TLS certificate chain** — leaf only, missing the Sectigo OV R40 intermediate — so strict clients (`curl`, Python) reject it while browsers mask it by fetching the intermediate via AIA. Until F5 fixes the binding, run the sync against an augmented CA bundle (system roots plus that intermediate) via `SSL_CERT_FILE`. (2) Its `index.txt` lists paths **without timestamps**, so every sync re-fetches the full ~5,600-document index instead of syncing incrementally. Both are current limitations of the feed, pending fixes on F5's side.
 - **Cisco PSIRT** — `https://www.cisco.com/.well-known/csaf/`. Works, but only because FleetCVEs sends a **curl User-Agent** on its CSAF fetches: the feed sits behind Akamai, which answers non-curl UAs with **HTTP 403** (a custom `FleetCVEs/…` UA and even a browser UA on a non-browser TLS stack are both rejected) while allowing `curl/*`. So it is User-Agent filtering, not TLS fingerprinting or rate limiting. The feed itself is healthy — timestamped `changes.csv`, ~2.9k documents — so sync is incremental after the first full import. Caveat: the curl UA is impersonation that leans on Akamai's current rule; if that tightens, Cisco 403s again, and `csaf.fetch` does not retry 403s.
 
-**Merge rule.** One record per CVE. A CSAF document whose CVE NVD already imported attaches to that NVD record as enrichment, and NVD stays canonical for product matching and rules. A vendor-only document (its CVE not yet in NVD) gets its own Inbox record keyed by tracking ID; when that CVE later appears in NVD, reconciliation merges the two into the NVD record, preserving notes and manual dispositions. Each advisory shows its source — `NVD`, `CSAF`, or `NVD + CSAF` — and the Inbox and CSV export can be filtered by it.
+**Merge rule.** One record per CVE. A CSAF document whose CVE(s) NVD already imported attaches to every matching NVD record as enrichment, and NVD stays canonical for product matching and rules. A vendor-only document (none of its CVEs are in NVD yet) gets its own Inbox record keyed by tracking ID; when a referenced CVE later appears in NVD, reconciliation links the document to each matching NVD record and retires the temporary tracking-ID record, preserving notes and manual dispositions. Each advisory shows its source — `NVD`, `CSAF`, or `NVD + CSAF` — and the Inbox and CSV export can be filtered by it.
 
-**Rule parity.** Product rules file CSAF advisories exactly as NVD ones: an advisory auto-files only when every known-affected product is covered. Version-based rules rely on fixed-version inference — a numeric `vendor_fix` remediation version *F* bounds the affected line (fixed in *F* means affected versions lie below *F*), so *F* at or below the rule's minimum/cutoff covers the advisory, and for a baseline *F* must also fall on the rule's branch. Unparseable versions, ambiguous or missing remediations, and products without a rule-matchable CPE or Package URL identification stay in the Inbox. Documents that declare only `product_status.fixed`, or otherwise do not enumerate known-affected products, cannot be auto-filed by version and remain in the Inbox for review.
+**Rule parity.** Product rules file CSAF advisories conservatively: an advisory auto-files only when every potentially affected product (`known_affected`, `first_affected`, `last_affected`, and `under_investigation` across all vulnerabilities in the document) is resolved via `product_tree` (`branches`, `full_product_names`, or `relationships`) and covered. Version-based rules rely on fixed-version inference when a vulnerability declares an unambiguous numeric `vendor_fix` remediation `fixedVersion` or `fixedBuild` *F* (fixed in *F* means affected versions lie below *F*), so *F* at or below the rule's minimum/cutoff covers the advisory, and for a baseline *F* must also fall on the rule's branch. Note that standard OASIS CSAF 2.0 remediations do not define a structured `fixedVersion` field; feeds without numeric `fixedVersion`/`fixedBuild` values, unparseable or conflicting remediations, products under investigation, and products without a rule-matchable CPE or Package URL stay in the Inbox. Documents that declare only `product_status.fixed`, or otherwise do not enumerate affected products, cannot be auto-filed by version and remain in the Inbox for review.
 
-**Failure isolation.** Each provider syncs independently. A malformed document, missing index, or unreachable provider is recorded against that provider (`last_error`) and never blocks the other providers or NVD.
+**Failure isolation & URL safety.** Each provider syncs independently. A malformed document, missing index, or unreachable provider is recorded against that provider (`last_error`) and never blocks the other providers or NVD. Permanent document errors (malformed JSON, 4xx, disallowed URLs) advance the checkpoint so a single broken file does not trigger repeated full-feed re-fetches, while transient network/5xx/429 errors keep the checkpoint for retry on the next poll interval. CSAF fetches and redirects allow only `http(s)` URLs, block loopback/link-local/unauthorized private IP hosts, and enforce a response size cap.
 
 **Not yet implemented.** CSAF *aggregator* listings — a feed that indexes other providers' documents — are not followed; point FleetCVEs at each provider's feed root directly. CSAF document signatures are stored but **not** cryptographically verified, so treat provider content with the same trust you give NVD.
 
@@ -84,8 +84,9 @@ fleetcves rules
 fleetcves disable-rule 1
 fleetcves delete-rule 1
 fleetcves csaf-providers
-fleetcves add-csaf-provider https://security.access.redhat.com/data/csaf/v2/advisories/
+fleetcves add-csaf-provider https://security.access.redhat.com/data/csaf/v2/advisories/ --name 'Red Hat' --interval 21600
 fleetcves disable-csaf-provider 1
+fleetcves enable-csaf-provider 1
 fleetcves remove-csaf-provider 1
 fleetcves export --state inbox --vendor cisco > inbox.csv
 fleetcves export --source csaf > csaf.csv
@@ -96,7 +97,7 @@ fleetcves --db /path/to/fleet.sqlite3 sync
 
 ## JSON API
 
-The localhost server exposes GET /api/advisories (search, vendor, product, severity, state, scope, source, limit, offset), GET /api/advisories/count, GET /api/advisories/{cve_id} (full stored NVD record), GET /api/advisories/{cve_id}/csaf (linked CSAF documents with publisher, tracking status/version, dates, product-status summary, remediations, and references), GET /api/export.csv (same filters), coverage, rules, and CSAF-provider (`/api/csaf-providers`) CRUD routes, and advisory notes/disposition updates. `source=nvd|csaf` filters by origin; `scope=covered|unmapped|all` defaults to all for API compatibility while the UI defaults to covered. The UI and CLI share one SQLite file.
+The localhost server exposes `GET /api/advisories` (search, vendor, product, severity, state, scope, source, limit, offset), `GET /api/advisories/count`, `GET /api/advisories/{cve_id}` (full stored raw record: NVD JSON, or CSAF JSON for CSAF-only records), `GET /api/advisories/{cve_id}/csaf` (linked CSAF documents with publisher, tracking status/version, dates, product-status summary, remediations, and references), `GET /api/export.csv` (and alias `GET /api/export`, streamed with the same filters), `GET/POST /api/sync`, coverage (`/api/coverage`), rules (`/api/rules`), and CSAF-provider (`/api/csaf-providers`) CRUD routes, and advisory notes/disposition updates (`PUT /api/advisories/{cve_id}/notes`, `PUT /api/advisories/{cve_id}/disposition`). Missing resources return `404`, duplicate providers return `409`, invalid inputs return `400`, and non-local `Host`/cross-site `Origin` requests return `403`. `source=nvd|csaf` filters by origin; `scope=covered|unmapped|all` defaults to `all` for API compatibility while the UI defaults to `covered`. The UI and CLI share one SQLite file (in WAL mode).
 
 For a local integration, for example:
 
@@ -118,5 +119,13 @@ Schema initialization is idempotent. Existing cves rows gain raw JSON and displa
 ## Check
 
 ```bash
-python -m unittest discover -v
+python -W error::ResourceWarning -m unittest discover -v
+```
+
+With dev tools installed (`pip install -e ".[dev]"`):
+
+```bash
+ruff check .
+mypy fleetcves.py rules.py csaf.py web.py
+pip-audit
 ```

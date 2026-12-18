@@ -6,6 +6,9 @@ requires-python = ">=3.11"
 # nicegui 4.2+ replaced vulnerable orjson with meteorjson; never resolve 4.0/4.1.
 dependencies = ["nicegui>=4.2,<5", "fastapi>=0.143.1", "pydantic>=2.9"]
 
+[project.optional-dependencies]
+dev = ["ruff>=0.9", "mypy>=1.14", "pip-audit>=2.7"]
+
 [project.scripts]
 fleetcves = "fleetcves:main"
 
@@ -15,3 +18,19 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 py-modules = ["fleetcves", "rules", "web", "csaf"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 140
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"test_*.py" = ["S101"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+warn_unused_ignores = true
