@@ -543,6 +543,7 @@ def initialize() -> None:
                     _migrate_v1_to_v2(conn)
                     if fresh_db:
                         conn.execute("INSERT OR IGNORE INTO metadata(key, value) VALUES ('enrich_backfill_v2_done', '1')")
+                        conn.execute("INSERT OR IGNORE INTO metadata(key, value) VALUES ('enrich_csaf_v2_done', '1')")
                     version = 2
                 violations = conn.execute('PRAGMA foreign_key_check').fetchall()
                 if violations:
@@ -757,7 +758,9 @@ def _evaluate(
     monitored_set = _monitored(db) if monitored is None else monitored
     document = _load_raw(raw)
     if isinstance(document, dict) and 'document' in document:
-        return evaluate_csaf(document, rules, monitored_set)
+        v_aliases = _approved_vendor_aliases(db) if vendor_aliases is None else vendor_aliases
+        p_aliases = _approved_product_aliases(db) if product_aliases is None else product_aliases
+        return evaluate_csaf(document, rules, monitored_set, v_aliases, p_aliases)
     if not isinstance(document, dict):
         return None
     result = evaluate(document, rules, monitored_set)
@@ -768,10 +771,15 @@ def _evaluate(
     if not has_configs or unmonitored_nvd is not None:
         documents = _linked_csaf_documents(db, ident)
         if documents:
-            csaf_result = evaluate_csaf_documents(documents, rules, monitored_set, extra_unmonitored=unmonitored_nvd)
+            v_aliases = _approved_vendor_aliases(db) if vendor_aliases is None else vendor_aliases
+            p_aliases = _approved_product_aliases(db) if product_aliases is None else product_aliases
+            csaf_result = evaluate_csaf_documents(
+                documents, rules, monitored_set, extra_unmonitored=unmonitored_nvd,
+                vendor_aliases=v_aliases, product_aliases=p_aliases,
+            )
             if csaf_result is not None:
                 return csaf_result
-            if any(_csaf_affected_products(doc) for doc in documents):
+            if any(_csaf_affected_products(doc, v_aliases, p_aliases) for doc in documents):
                 # Linked CSAF declared affected products and left at least one uncovered; stay in Inbox.
                 return None
     if not has_configs and document.get('affected'):
@@ -910,9 +918,14 @@ def sync_advisories(on_progress=None):
         return total
 
 
-def _csaf_pairs(document):
+def _csaf_pairs(
+    document: dict[str, Any],
+    vendor_aliases: dict[str, str] | None = None,
+    product_aliases: dict[tuple[str, str], str] | None = None,
+) -> list[tuple[str, str]]:
     """Rule-matchable vendor/product pairs a CSAF document marks as known-affected."""
-    return sorted({(entry['vendor'], entry['product']) for entry in _csaf_affected_products(document)
+    return sorted({(entry['vendor'], entry['product'])
+                   for entry in _csaf_affected_products(document, vendor_aliases, product_aliases)
                    if entry['vendor'] and entry['product']})
 
 
@@ -922,10 +935,17 @@ def _refresh_products_text(db, ident):
     db.execute('UPDATE cves SET products=? WHERE id=?', (', '.join(pairs), ident))
 
 
-def _reindex_csaf_products(db: sqlite3.Connection, ident: str) -> None:
+def _reindex_csaf_products(
+    db: sqlite3.Connection,
+    ident: str,
+    vendor_aliases: dict[str, str] | None = None,
+    product_aliases: dict[tuple[str, str], str] | None = None,
+) -> None:
     """Keep vendor/product pairs contributed by linked CSAF documents after an NVD reindex."""
     if not db.execute('SELECT 1 FROM csaf_document_cves WHERE cve_id=? LIMIT 1', (ident,)).fetchone():
         return
+    v_aliases = _approved_vendor_aliases(db) if vendor_aliases is None else vendor_aliases
+    p_aliases = _approved_product_aliases(db) if product_aliases is None else product_aliases
     for (raw,) in db.execute(
             '''SELECT r.raw FROM csaf_document_cves l
                JOIN csaf_document_raw r ON r.doc_id = l.doc_id
@@ -933,7 +953,7 @@ def _reindex_csaf_products(db: sqlite3.Connection, ident: str) -> None:
         document = _load_raw(raw)
         if not isinstance(document, dict):
             continue
-        pairs = _csaf_pairs(document)
+        pairs = _csaf_pairs(document, v_aliases, p_aliases)
         if pairs:
             _insert_advisory_products(db, ident, [(v, p, 'csaf') for v, p in pairs])
     _refresh_products_text(db, ident)
@@ -951,17 +971,17 @@ def _reindex_advisory_products(
         WHERE c.id=?''', (ident,)).fetchone()
     if not row:
         return
+    v_aliases = _approved_vendor_aliases(db) if vendor_aliases is None else vendor_aliases
+    p_aliases = _approved_product_aliases(db) if product_aliases is None else product_aliases
     db.execute('DELETE FROM advisory_products WHERE cve_id=?', (ident,))
     if 'nvd' in (row['sources'] or '') and row['raw']:
         parsed = _load_raw(row['raw'])
         if isinstance(parsed, dict):
-            v_aliases = _approved_vendor_aliases(db) if vendor_aliases is None else vendor_aliases
-            p_aliases = _approved_product_aliases(db) if product_aliases is None else product_aliases
             nvd_pairs = _matches_with_source(parsed, v_aliases, p_aliases)
             has_nvd_cpe = any(src == 'nvd_cpe' for _, _, src in nvd_pairs)
             _insert_advisory_products(db, ident, nvd_pairs)
             _update_cna_vendors(db, ident, parsed, has_nvd_cpe)
-    _reindex_csaf_products(db, ident)
+    _reindex_csaf_products(db, ident, v_aliases, p_aliases)
     _refresh_products_text(db, ident)
 
 
@@ -1537,7 +1557,7 @@ def _reindex_for_raw_vendor(db: sqlite3.Connection, alias: str) -> int:
 
 
 def _reindex_for_product_alias(db: sqlite3.Connection, vendor: str, alias_product: str, canonical_product: str) -> int:
-    """Re-index CNA-mapped advisories for vendor matching either alias_product or canonical_product."""
+    """Re-index CNA and CSAF advisories for vendor matching either alias_product or canonical_product."""
     slug = enrichment.slugify_identifier(alias_product)
     products = list({p for p in (alias_product, slug, canonical_product) if p})
     placeholders = ','.join('?' for _ in products)
@@ -1546,7 +1566,7 @@ def _reindex_for_product_alias(db: sqlite3.Connection, vendor: str, alias_produc
         for row in db.execute(
             f'''SELECT DISTINCT cve_id FROM advisory_products
                 WHERE vendor=? AND product IN ({placeholders})
-                  AND source IN ('nvd_affected', 'nvd_affected_cpe')''',  # noqa: S608
+                  AND source IN ('nvd_affected', 'nvd_affected_cpe', 'csaf')''',  # noqa: S608
             (vendor, *products),
         ).fetchall()
     ]
@@ -1714,11 +1734,15 @@ def refresh_alias_suggestions(vendors: list[str] | None = None) -> int:
 
 
 def enrichment_needed() -> bool:
-    """Return True when the one-time v2 CNA affectedData backfill has not completed yet."""
+    """Return True when the one-time v2 CNA affectedData or CSAF product backfill has not completed yet."""
     with database() as db:
-        if db.execute("SELECT 1 FROM metadata WHERE key='enrich_backfill_v2_done'").fetchone():
-            return False
-        return db.execute('SELECT 1 FROM cves LIMIT 1').fetchone() is not None
+        if not db.execute("SELECT 1 FROM metadata WHERE key='enrich_backfill_v2_done'").fetchone():
+            if db.execute('SELECT 1 FROM cves LIMIT 1').fetchone() is not None:
+                return True
+        if not db.execute("SELECT 1 FROM metadata WHERE key='enrich_csaf_v2_done'").fetchone():
+            if db.execute("SELECT 1 FROM cves WHERE sources IN ('csaf', 'nvd,csaf') LIMIT 1").fetchone() is not None:
+                return True
+        return False
 
 
 def _upsert_learned_aliases(
@@ -1804,6 +1828,7 @@ def enrich_advisories(
         with database() as db:
             _seed_bundled_aliases(db)
             backfill_done = bool(db.execute("SELECT 1 FROM metadata WHERE key='enrich_backfill_v2_done'").fetchone())
+            csaf_done = bool(db.execute("SELECT 1 FROM metadata WHERE key='enrich_csaf_v2_done'").fetchone())
 
         # Stage 1: Mine 1:1 co-occurrence aliases from analyzed NVD CVEs (with both configurations & affected).
         vendor_counts: dict[str, Counter[str]] = defaultdict(Counter)
@@ -1898,7 +1923,7 @@ def enrich_advisories(
                         db.execute("DELETE FROM advisory_products WHERE cve_id=? AND source != 'csaf'", (ident,))
                         _insert_advisory_products(db, ident, nvd_pairs)
                         _update_cna_vendors(db, ident, doc, has_nvd_cpe)
-                        _reindex_csaf_products(db, ident)
+                        _reindex_csaf_products(db, ident, v_aliases, p_aliases)
                         _refresh_products_text(db, ident)
                         _decision(db, ident, row['raw'], active, monitored, v_aliases, p_aliases)
                         if nvd_pairs:
@@ -1917,6 +1942,38 @@ def enrich_advisories(
                     enriched_cves += _reindex_for_raw_vendor(db, alias)
                 for vendor_name, alias_prod, canon_prod in changed_products:
                     enriched_cves += _reindex_for_product_alias(db, vendor_name, alias_prod, canon_prod)
+
+        # Stage 2b: Re-index CSAF-linked advisories so branch-resolved products and provenance are accurate.
+        if full or not csaf_done:
+            with database() as db:
+                total_csaf = db.execute("SELECT COUNT(*) FROM cves WHERE sources IN ('csaf', 'nvd,csaf')").fetchone()[0]
+            csaf_last_id = ''
+            csaf_processed = 0
+            while True:
+                with database() as db:
+                    batch = db.execute(
+                        '''SELECT c.id, r.raw FROM cves c
+                           LEFT JOIN advisory_raw r ON r.cve_id = c.id
+                           WHERE c.id > ? AND c.sources IN ('csaf', 'nvd,csaf')
+                           ORDER BY c.id LIMIT ?''',
+                        (csaf_last_id, batch_size),
+                    ).fetchall()
+                    if not batch:
+                        db.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES ('enrich_csaf_v2_done', ?)", (now(),))
+                        break
+                    csaf_last_id = batch[-1]['id']
+                    active = _enabled(db)
+                    monitored = _monitored(db)
+                    v_aliases = _approved_vendor_aliases(db)
+                    p_aliases = _approved_product_aliases(db)
+                    for row in batch:
+                        ident = row['id']
+                        _reindex_advisory_products(db, ident, v_aliases, p_aliases)
+                        _decision(db, ident, row['raw'], active, monitored, v_aliases, p_aliases)
+                        enriched_cves += 1
+                csaf_processed += len(batch)
+                if on_progress:
+                    on_progress('csaf_backfill', csaf_processed, max(total_csaf, csaf_processed))
 
         # Stage 3: Refresh fuzzy & domain suggestions for all monitored vendors.
         with database() as db:
@@ -2352,15 +2409,15 @@ def uncovered_by_cve(
             if not isinstance(doc, dict):
                 result[ident] = None
                 continue
-            uncovered = uncovered_products(doc, rules_list_active, monitored_set)
+            uncovered = uncovered_products(doc, rules_list_active, monitored_set, v_aliases, p_aliases)
             if 'document' not in doc:
                 unmonitored_nvd = nvd_unmonitored_only(doc, monitored_set)
                 has_configs = bool(doc.get('configurations'))
                 csaf_handled = False
                 if (uncovered is None and not has_configs) or (uncovered != [] and unmonitored_nvd is not None):
                     documents = _linked_csaf_documents(db, ident)
-                    if documents and any(_csaf_affected_products(d) for d in documents):
-                        uncovered = uncovered_csaf_documents(documents, rules_list_active, monitored_set)
+                    if documents and any(_csaf_affected_products(d, v_aliases, p_aliases) for d in documents):
+                        uncovered = uncovered_csaf_documents(documents, rules_list_active, monitored_set, v_aliases, p_aliases)
                         csaf_handled = True
                 if not has_configs and not csaf_handled and doc.get('affected'):
                     uncovered = uncovered_nvd_affected(doc, rules_list_active, monitored_set, v_aliases, p_aliases)

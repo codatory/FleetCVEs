@@ -339,7 +339,11 @@ async def run_enrich(full: bool = False) -> None:
 
     def progress(stage: str, processed: int, total: int) -> None:
         global enrich_state
-        label = 'Learning aliases' if stage == 'learning' else 'Enriching CNA products'
+        label = (
+            'Learning aliases' if stage == 'learning'
+            else 'Enriching CSAF products' if stage == 'csaf_backfill'
+            else 'Enriching CNA products'
+        )
         enrich_state = f'{label} · {processed:,}/{total:,}'
 
     async def work() -> None:
@@ -579,6 +583,8 @@ def show_nvd_detail(cve_id):
         v_aliases, p_aliases = store.approved_alias_maps()
         cna_entries = rules_engine.nvd_affected_entries(cve, v_aliases, p_aliases)
         ui.label('CNA affected products (CVE 5.0)').classes('font-semibold mt-2')
+        if configurations:
+            ui.label('Informational — NVD CPE configurations (or linked CSAF) take precedence for rule evaluation.').classes('text-xs text-gray-500')
         if not cna_entries:
             ui.label('CNA affected data declares no affected products.').classes('text-sm text-gray-600')
         else:
@@ -589,13 +595,15 @@ def show_nvd_detail(cve_id):
                 canon_label = f'{vendor_name} / {product_name}'
                 mapped_note = f' (CNA: {raw_label})' if raw_label.casefold() != canon_label.casefold() else ''
                 src_tag = 'CPE' if entry.get('source') == 'nvd_affected_cpe' else 'CNA'
-                text = f"[{src_tag}] {canon_label}{mapped_note} · {entry.get('range_text') or 'unspecified versions'}"
+                mods = entry.get('modules') or []
+                mod_note = f" · modules: {', '.join(mods[:4])}" + (f' +{len(mods) - 4} more' if len(mods) > 4 else '') if mods else ''
+                text = f"[{src_tag}] {canon_label}{mapped_note}{mod_note} · {entry.get('range_text') or 'unspecified versions'}"
                 if entry.get('cna_source'):
                     text += f" · source: {entry['cna_source']}"
                 status, rule_id = rules_engine.nvd_affected_entry_status(entry, active_rules, monitored_vendors)
-                if status == 'covered' and not configurations:
+                if status == 'covered':
                     ui.label(f'{text} · covered by rule #{rule_id}').classes('font-mono text-xs break-all line-through text-gray-400')
-                elif status == 'unmonitored' and not configurations:
+                elif status == 'unmonitored':
                     ui.label(f'{text} · unmonitored vendor').classes('font-mono text-xs break-all text-gray-400')
                 else:
                     ui.label(text).classes('font-mono text-xs break-all')
@@ -893,6 +901,41 @@ def index():
                     ui.label('Enter a vendor above (or add one in Coverage) to browse its known products.').classes('text-sm text-gray-600')
                     return
                 all_items = store.vendor_products(vname)
+                prod_aliases = store.product_aliases(vname)
+                approved_pa = [pa for pa in prod_aliases if pa['status'] == 'approved']
+                suggested_pa = [pa for pa in prod_aliases if pa['status'] == 'suggested']
+                with ui.expansion(
+                    f"Product aliases ({len(approved_pa)} active" + (f", {len(suggested_pa)} suggested)" if suggested_pa else ')'),
+                    value=bool(suggested_pa),
+                ).classes('w-full border rounded my-2 text-sm'):
+                    ui.label('Map alternate CNA or CSAF product names onto a canonical product so existing rules apply automatically.').classes('text-xs text-gray-600')
+                    with ui.row().classes('items-center gap-2 flex-wrap mt-1'):
+                        pa_alias_in = ui.input(placeholder='Alias product (e.g. big-ip_cnf)').props('dense').classes('w-60')
+                        pa_canon_in = ui.input(placeholder='Canonical product (e.g. big-ip_next)').props('dense').classes('w-60')
+                        def add_pa(v=vname, a_in=pa_alias_in, c_in=pa_canon_in):
+                            if change(lambda: store.add_product_alias(v, a_in.value or '', c_in.value or ''), refresh_rule_views):
+                                a_in.value = ''
+                                c_in.value = ''
+                        pa_canon_in.on('keydown.enter', lambda _, v=vname, a_in=pa_alias_in, c_in=pa_canon_in: add_pa(v, a_in, c_in))
+                        ui.button('Add alias', on_click=lambda _, v=vname, a_in=pa_alias_in, c_in=pa_canon_in: add_pa(v, a_in, c_in)).props('outline dense size=sm')
+                    if suggested_pa:
+                        with ui.column().classes('w-full bg-amber-50 border border-amber-200 rounded p-2 gap-1 mt-2'):
+                            ui.label(f"Suggested product aliases ({len(suggested_pa)})").classes('text-xs font-semibold text-amber-900')
+                            for sug in suggested_pa[:15]:
+                                conf = int(round((sug.get('confidence') or 0) * 100))
+                                desc = f"{sug['alias_product']} → {sug['canonical_product']} · {sug.get('reason') or sug['origin']} ({conf}%)"
+                                with ui.row().classes('w-full items-center gap-2 flex-wrap'):
+                                    ui.label(desc).classes('font-mono text-xs text-amber-950 flex-1')
+                                    ui.button('Approve', on_click=lambda _, v=vname, ap=sug['alias_product']: change(lambda: store.set_product_alias_status(v, ap, 'approved'), refresh_rule_views)).props('outline dense size=sm color=positive')
+                                    ui.button('Dismiss', on_click=lambda _, v=vname, ap=sug['alias_product']: change(lambda: store.set_product_alias_status(v, ap, 'rejected'), refresh_rule_views)).props('flat dense size=sm color=negative')
+                    if approved_pa:
+                        with ui.row().classes('w-full items-center gap-1.5 flex-wrap mt-2'):
+                            for pa in approved_pa[:40]:
+                                with ui.row().classes('items-center gap-0.5 bg-gray-100 rounded px-2 py-0.5'):
+                                    ui.label(f"{pa['alias_product']} → {pa['canonical_product']} ({pa['origin']})").classes('font-mono text-xs text-gray-800')
+                                    ui.button('×', on_click=lambda _, v=vname, ap=pa['alias_product']: change(lambda: store.delete_product_alias(v, ap), refresh_rule_views)).props('flat dense size=xs').tooltip('Remove product alias')
+                            if len(approved_pa) > 40:
+                                ui.label(f'+{len(approved_pa) - 40} more').classes('text-xs text-gray-500')
                 needle = (prod_search.value or '').strip().casefold()
                 filtered = [
                     item for item in all_items

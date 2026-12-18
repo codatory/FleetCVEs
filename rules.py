@@ -594,13 +594,14 @@ def parse_vers_ranges(spec: str) -> list[_Bounds] | None:
 
 
 def _csaf_nodes(document):
-    """Product tree nodes indexed by product_id and name, plus relationship component refs and parent branch IDs."""
+    """Product tree nodes indexed by product_id and name, relationship refs, parent branch IDs, and branch (vendor, product_name)."""
     by_name: dict[str, dict[str, Any]] = {}
     by_id: dict[str, dict[str, Any]] = {}
     rel_refs: dict[str, str] = {}
     parent_by_id: dict[int, int | None] = {}
+    branch_context: dict[int, tuple[str, str]] = {}
 
-    def register(node, product_obj=None, parent_key=None):
+    def register(node, product_obj=None, parent_key=None, vendor_name='', product_name=''):
         product = product_obj if isinstance(product_obj, dict) else (
             node.get('product') if isinstance(node.get('product'), dict) else {}
         )
@@ -611,15 +612,21 @@ def _csaf_nodes(document):
         if isinstance(name, str) and name:
             by_name.setdefault(name, node)
         parent_by_id.setdefault(id(node), parent_key)
+        if vendor_name and product_name:
+            branch_context.setdefault(id(node), (vendor_name, product_name))
 
-    def visit(nodes, parent_key=None, depth=0):
+    def visit(nodes, parent_key=None, vendor_name='', product_name='', depth=0):
         if depth > _MAX_DEPTH or not isinstance(nodes, list):
             return
         for node in nodes:
             if not isinstance(node, dict):
                 continue
-            register(node, parent_key=parent_key)
-            visit(node.get('branches'), id(node), depth + 1)
+            cat = node.get('category')
+            raw_name = node.get('name') if isinstance(node.get('name'), str) else ''
+            next_vendor = raw_name.strip() if cat == 'vendor' and raw_name.strip() else vendor_name
+            next_product = raw_name.strip() if cat == 'product_name' and raw_name.strip() else product_name
+            register(node, parent_key=parent_key, vendor_name=next_vendor, product_name=next_product)
+            visit(node.get('branches'), id(node), next_vendor, next_product, depth + 1)
 
     tree = document.get('product_tree')
     if isinstance(tree, dict):
@@ -639,14 +646,62 @@ def _csaf_nodes(document):
                     rel_refs.setdefault(rel_id, prod_ref)
     elif isinstance(tree, list):
         visit(tree)
-    return by_name, by_id, rel_refs, parent_by_id
+    return by_name, by_id, rel_refs, parent_by_id, branch_context
 
 
-def _csaf_identification(node, by_id=None, rel_refs=None):
-    """(vendor, product) from a node's product_identification_helper; follows relationship product_reference."""
+def _apply_aliases(
+    vendor: str,
+    product: str,
+    vendor_aliases: dict[str, str] | None = None,
+    product_aliases: dict[tuple[str, str], str] | None = None,
+    *,
+    slugify_names: bool = False,
+) -> tuple[str, str] | None:
+    v_map = vendor_aliases or {}
+    p_map = product_aliases or {}
+    v_raw = vendor.strip()
+    p_raw = product.strip()
+    if not v_raw or not p_raw:
+        return None
+    v_key = v_raw.casefold()
+    v_slug = slugify_identifier(v_raw)
+    if v_key in v_map:
+        cv = v_map[v_key]
+    elif v_slug and v_slug in v_map:
+        cv = v_map[v_slug]
+    else:
+        cv = v_slug if slugify_names else v_raw
+    if not cv:
+        return None
+    cv_key = cv.casefold()
+    p_key = p_raw.casefold()
+    p_slug = slugify_identifier(p_raw)
+    if (cv_key, p_key) in p_map:
+        cp = p_map[(cv_key, p_key)]
+    elif p_slug and (cv_key, p_slug) in p_map:
+        cp = p_map[(cv_key, p_slug)]
+    else:
+        cp = p_slug if slugify_names else p_raw
+    if not cp:
+        return None
+    return cv, cp
+
+
+def _csaf_identification(
+    node,
+    by_id=None,
+    rel_refs=None,
+    branch_context=None,
+    vendor_aliases=None,
+    product_aliases=None,
+):
+    """(vendor, product) from a node's CPE/PURL helper, falling back to CSAF vendor/product_name branches."""
     seen = set()
     current = node
+    fallback_ctx: tuple[str, str] | None = None
     while isinstance(current, dict):
+        if fallback_ctx is None and branch_context and id(current) in branch_context:
+            fallback_ctx = branch_context[id(current)]
         raw_product = current.get('product')
         product: dict[str, Any] = raw_product if isinstance(raw_product, dict) else {}
         helper = current.get('product_identification_helper') or product.get('product_identification_helper')
@@ -654,16 +709,20 @@ def _csaf_identification(node, by_id=None, rel_refs=None):
             for criteria in _csaf_values(helper.get('cpe')):
                 pair = _csaf_vendor_product(criteria)
                 if pair:
-                    return pair
+                    return _apply_aliases(pair[0], pair[1], vendor_aliases, product_aliases)
             for purl in _csaf_values(helper.get('purl')):
                 pair = _purl_namespace_name(purl)
                 if pair:
-                    return pair
+                    return _apply_aliases(pair[0], pair[1], vendor_aliases, product_aliases)
         ident = product.get('product_id') or current.get('product_id')
         if not (by_id and rel_refs and isinstance(ident, str) and ident in rel_refs and ident not in seen):
             break
         seen.add(ident)
         current = by_id.get(rel_refs[ident])
+    if fallback_ctx is not None:
+        raw_v, raw_p = fallback_ctx
+        if raw_v.casefold() not in _PLACEHOLDER_NAMES and raw_p.casefold() not in _PLACEHOLDER_NAMES:
+            return _apply_aliases(raw_v, raw_p, vendor_aliases, product_aliases, slugify_names=True)
     return None
 
 
@@ -717,6 +776,9 @@ def _csaf_vuln_status_fixes(
     by_id: dict[str, dict[str, Any]],
     rel_refs: dict[str, str],
     parent_by_id: dict[int, int | None],
+    branch_context: dict[int, tuple[str, str]] | None = None,
+    vendor_aliases: dict[str, str] | None = None,
+    product_aliases: dict[tuple[str, str], str] | None = None,
 ) -> dict[tuple[int, str, str], list[tuple[tuple[int, ...] | None, tuple[int, ...] | None]]]:
     """Index product_status.fixed sibling version nodes by (parent_branch_id, vendor_cf, product_cf).
 
@@ -734,7 +796,7 @@ def _csaf_vuln_status_fixes(
         parent_key = parent_by_id.get(id(node))
         if parent_key is None:
             continue
-        ident = _csaf_identification(node, by_id, rel_refs)
+        ident = _csaf_identification(node, by_id, rel_refs, branch_context, vendor_aliases, product_aliases)
         if not ident:
             continue
         raw_name = node.get('name')
@@ -790,7 +852,36 @@ def _csaf_bounds_text(bounds: _Bounds, refined_fix: tuple[int, ...] | None) -> s
     return text
 
 
-def _csaf_affected_products(document):
+def _csaf_vuln_is_not_affected_only(status: dict[str, Any]) -> bool:
+    """Return True when a CSAF vulnerability product_status explicitly declares only known_not_affected."""
+    if not _csaf_values(status.get('known_not_affected')):
+        return False
+    return all(
+        not _csaf_values(status.get(key))
+        for key in status
+        if key != 'known_not_affected'
+    )
+
+
+def _csaf_is_not_affected_only(document: dict[str, Any]) -> bool:
+    """Return True when every vulnerability in a valid CSAF document declares only known_not_affected."""
+    if not isinstance(document, dict):
+        return False
+    vulns = document.get('vulnerabilities')
+    if not isinstance(vulns, list) or not vulns:
+        return False
+    return all(
+        isinstance(v, dict) and isinstance(v.get('product_status'), dict)
+        and _csaf_vuln_is_not_affected_only(v['product_status'])
+        for v in vulns
+    )
+
+
+def _csaf_affected_products(
+    document,
+    vendor_aliases: dict[str, str] | None = None,
+    product_aliases: dict[tuple[str, str], str] | None = None,
+):
     """Potentially affected products as {vendor, product, fixed, bounds, range_text} entries.
 
     vendor/product are None when no rule-matchable identification exists or a vulnerability
@@ -802,7 +893,7 @@ def _csaf_affected_products(document):
     """
     if not isinstance(document, dict):
         return []
-    by_name, by_id, rel_refs, parent_by_id = _csaf_nodes(document)
+    by_name, by_id, rel_refs, parent_by_id, branch_context = _csaf_nodes(document)
     if not by_name and not by_id:
         return []
     vulnerabilities = document.get('vulnerabilities')
@@ -831,7 +922,9 @@ def _csaf_affected_products(document):
             add(None, None, None)
             continue
         fixes = _csaf_vuln_remediation_fixes(vulnerability)
-        status_fixes = _csaf_vuln_status_fixes(vulnerability, by_name, by_id, rel_refs, parent_by_id)
+        status_fixes = _csaf_vuln_status_fixes(
+            vulnerability, by_name, by_id, rel_refs, parent_by_id, branch_context, vendor_aliases, product_aliases,
+        )
         affected_refs = []
         for status_key in ('known_affected', 'first_affected', 'last_affected'):
             for name in _csaf_values(status.get(status_key)):
@@ -840,6 +933,8 @@ def _csaf_affected_products(document):
             # Under investigation products can never be auto-filed by version inference.
             affected_refs.append((name, False))
         if not affected_refs:
+            if _csaf_vuln_is_not_affected_only(status):
+                continue
             add(None, None, None)
             continue
         for name, allow_version_inference in affected_refs:
@@ -847,7 +942,7 @@ def _csaf_affected_products(document):
             if node is None:
                 add(None, None, None)
                 continue
-            ident = _csaf_identification(node, by_id, rel_refs)
+            ident = _csaf_identification(node, by_id, rel_refs, branch_context, vendor_aliases, product_aliases)
             vendor, product = ident if ident else (None, None)
             product_obj = node.get('product') if isinstance(node.get('product'), dict) else {}
             product_id = product_obj.get('product_id') or node.get('product_id')
@@ -957,6 +1052,8 @@ def evaluate_csaf_documents(
     rules: list[dict[str, Any]],
     monitored_vendors: set[str] | None = None,
     extra_unmonitored: list[str] | None = None,
+    vendor_aliases: dict[str, str] | None = None,
+    product_aliases: dict[tuple[str, str], str] | None = None,
 ) -> tuple[list[int], str] | None:
     """Evaluate one or more CSAF documents together under conservative rule parity.
 
@@ -969,10 +1066,14 @@ def evaluate_csaf_documents(
         return None
     all_entries: list[dict[str, Any]] = []
     for document in documents:
-        doc_entries = _csaf_affected_products(document)
+        doc_entries = _csaf_affected_products(document, vendor_aliases, product_aliases)
         if not doc_entries:
+            if _csaf_is_not_affected_only(document):
+                continue
             return None
         all_entries.extend(doc_entries)
+    if not all_entries:
+        return None
     monitored = {vendor.casefold() for vendor in monitored_vendors} if monitored_vendors else None
     applied: list[int] = []
     grouped: dict[tuple[int, str, str], tuple[dict[str, Any], list[str]]] = {}
@@ -1045,6 +1146,8 @@ def evaluate_csaf(
     document: dict[str, Any],
     rules: list[dict[str, Any]],
     monitored_vendors: set[str] | None = None,
+    vendor_aliases: dict[str, str] | None = None,
+    product_aliases: dict[tuple[str, str], str] | None = None,
 ) -> tuple[list[int], str] | None:
     """Return rule ids and reasons only when every relevant affected CSAF product is safely excluded.
 
@@ -1055,13 +1158,17 @@ def evaluate_csaf(
     line (fixed in F means the affected versions lie below F). Unparseable versions, ambiguous
     fixes, and unidentified products stay in the Inbox.
     """
-    return evaluate_csaf_documents([document], rules, monitored_vendors)
+    return evaluate_csaf_documents(
+        [document], rules, monitored_vendors, vendor_aliases=vendor_aliases, product_aliases=product_aliases,
+    )
 
 
 def uncovered_csaf_documents(
     documents: list[dict[str, Any]],
     rules: list[dict[str, Any]],
     monitored_vendors: set[str] | None = None,
+    vendor_aliases: dict[str, str] | None = None,
+    product_aliases: dict[tuple[str, str], str] | None = None,
 ) -> list[str] | None:
     """Return deduplicated vendor/product strings blocking auto-filing across CSAF documents, or None if unevaluable."""
     if not documents:
@@ -1072,10 +1179,14 @@ def uncovered_csaf_documents(
     unmonitored_labels: list[str] = []
     unmonitored_seen: set[str] = set()
     any_covered = False
+    any_entries = False
     for document in documents:
-        entries = _csaf_affected_products(document)
+        entries = _csaf_affected_products(document, vendor_aliases, product_aliases)
         if not entries:
+            if _csaf_is_not_affected_only(document):
+                continue
             return None
+        any_entries = True
         for entry in entries:
             vendor, product, fixed, bounds = entry['vendor'], entry['product'], entry['fixed'], entry.get('bounds')
             if not vendor or not product:
@@ -1095,6 +1206,8 @@ def uncovered_csaf_documents(
                 if key not in unmonitored_seen:
                     unmonitored_seen.add(key)
                     unmonitored_labels.append(label)
+    if not any_entries:
+        return None
     if uncovered:
         return uncovered
     return [] if any_covered else unmonitored_labels
@@ -1104,10 +1217,12 @@ def uncovered_products(
     document: dict[str, Any],
     rules: list[dict[str, Any]],
     monitored_vendors: set[str] | None = None,
+    vendor_aliases: dict[str, str] | None = None,
+    product_aliases: dict[tuple[str, str], str] | None = None,
 ) -> list[str] | None:
     """Return deduplicated vendor/product strings blocking auto-filing, or None if config is unevaluable."""
     if 'document' in document:
-        return uncovered_csaf_documents([document], rules, monitored_vendors)
+        return uncovered_csaf_documents([document], rules, monitored_vendors, vendor_aliases, product_aliases)
     monitored = {vendor.casefold() for vendor in monitored_vendors} if monitored_vendors else None
 
     matches = _vulnerable_matches(document)
@@ -1171,6 +1286,7 @@ def _affected_version_bounds(ver: dict[str, Any]) -> tuple[_Bounds | None, str]:
         return None, range_text
 
     changes = ver.get('changes')
+    unaffected_change_labels: list[str] = []
     if changes is not None:
         if not isinstance(changes, list):
             return None, range_text
@@ -1180,6 +1296,13 @@ def _affected_version_bounds(ver: dict[str, Any]) -> tuple[_Bounds | None, str]:
                 # strictly 'unaffected' transitions only narrow the affected set, so ignoring
                 # them is conservative (widens the range).
                 return None, range_text
+            at_val = str(change.get('at') or '').strip()
+            if at_val:
+                unaffected_change_labels.append(at_val)
+        if unaffected_change_labels:
+            shown = ', '.join(unaffected_change_labels[:3])
+            extra = f' +{len(unaffected_change_labels) - 3} more' if len(unaffected_change_labels) > 3 else ''
+            range_text = f'{range_text} (unaffected at {shown}{extra})'
 
     if raw_lt or raw_lte:
         raw_end = raw_lt or raw_lte
@@ -1193,6 +1316,13 @@ def _affected_version_bounds(ver: dict[str, Any]) -> tuple[_Bounds | None, str]:
             lower, lower_exc, lower_raw = _advisory_lower(_strip_leading_v(raw_start), False)
             if lower is None:
                 return None, range_text
+        if raw_end == '*' and len(unaffected_change_labels) == 1:
+            # Only derive a cutoff from lessThan='*' + changes[] when there is a single
+            # clean numeric (non-hotfix) unaffected release strictly above lower.
+            clean_fix = _advisory_version(_strip_leading_v(unaffected_change_labels[0]))
+            if clean_fix is not None and (lower is None or _compare(lower, clean_fix) < 0):
+                return (lower, lower_exc, clean_fix, True), range_text
+            return None, range_text
         upper, upper_exc, upper_raw = _advisory_upper(_strip_leading_v(raw_end), end_exc)
         if upper is None:
             return None, range_text
@@ -1330,6 +1460,7 @@ def nvd_affected_entries(
             identities = _resolve_affected_identities(item, vendor_aliases, product_aliases)
             raw_vendor = str(item.get('vendor') or '').strip()
             raw_product = str(item.get('product') or '').strip()
+            modules = [str(m).strip() for m in (item.get('modules') or []) if isinstance(m, str) and m.strip()]
             if not identities:
                 entries.append({
                     'vendor': None,
@@ -1340,6 +1471,7 @@ def nvd_affected_entries(
                     'raw_vendor': raw_vendor,
                     'raw_product': raw_product,
                     'cna_source': cna_source,
+                    'modules': modules,
                 })
                 continue
             default_status = str(item.get('defaultStatus') or '').strip().casefold()
@@ -1387,6 +1519,7 @@ def nvd_affected_entries(
                         'raw_vendor': rv,
                         'raw_product': rp,
                         'cna_source': cna_source,
+                        'modules': modules,
                     })
     return entries
 

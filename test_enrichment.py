@@ -215,6 +215,51 @@ class AffectedRulesTest(unittest.TestCase):
             {'id': 2, 'kind': 'older', 'vendor': 'cyberpower', 'product': 'powerpanel', 'minimum_version': '4.12.4', 'reason': 'Retired', 'enabled': 1},
         ]))
 
+    def test_cna_star_changes_displays_fixes_stays_conservative_on_hotfixes_and_parses_clean_numeric(self):
+        # F5 style EHF hotfix in changes[] with lessThan='*' must display fixes but NEVER auto-file by version
+        f5_ehf = cna_cve('CVE-2026-121805', [{
+            'vendor': 'F5',
+            'product': 'BIG-IP',
+            'modules': ['PEM', 'PEM::subscriber iRule Command'],
+            'defaultStatus': 'unknown',
+            'versions': [{
+                'version': '17.5.0',
+                'lessThan': '*',
+                'status': 'affected',
+                'changes': [
+                    {'at': 'BIGIP-17.5.1.11.0.61.12-ENG', 'status': 'unaffected'},
+                    {'at': 'BIGIP-17.5.1.10.0.80.35-ENG', 'status': 'unaffected'},
+                ],
+            }],
+        }])
+        entries = rules.nvd_affected_entries(f5_ehf)
+        self.assertEqual(len(entries), 1)
+        self.assertIsNone(entries[0]['bounds'])
+        self.assertIn('BIGIP-17.5.1.11.0.61.12-ENG', entries[0]['range_text'])
+        self.assertEqual(entries[0]['modules'], ['PEM', 'PEM::subscriber iRule Command'])
+        self.assertIsNone(rules.evaluate_nvd_affected(f5_ehf, [
+            {'id': 1, 'kind': 'deployed', 'vendor': 'f5', 'product': 'big-ip', 'minimum_version': '17.5.1.12', 'reason': '', 'enabled': 1},
+        ]))
+
+        # Single clean numeric unaffected change on lessThan='*' safely derives < U for historic CVEs
+        clean_fix = cna_cve('CVE-2022-99999', [{
+            'vendor': 'Acme',
+            'product': 'Server',
+            'defaultStatus': 'unaffected',
+            'versions': [{
+                'version': '2.0.0',
+                'lessThan': '*',
+                'status': 'affected',
+                'changes': [{'at': '2.4.1', 'status': 'unaffected'}],
+            }],
+        }])
+        self.assertIsNotNone(rules.evaluate_nvd_affected(clean_fix, [
+            {'id': 2, 'kind': 'deployed', 'vendor': 'acme', 'product': 'server', 'minimum_version': '2.5.0', 'reason': '', 'enabled': 1},
+        ]))
+        self.assertIsNone(rules.evaluate_nvd_affected(clean_fix, [
+            {'id': 2, 'kind': 'deployed', 'vendor': 'acme', 'product': 'server', 'minimum_version': '2.4.0', 'reason': '', 'enabled': 1},
+        ]))
+
 
 class EnrichmentUnitTest(unittest.TestCase):
     def test_source_domain_filters_generic_cnas(self):
@@ -474,6 +519,110 @@ class EnrichmentStoreTest(unittest.TestCase):
         # Must reopen into Inbox because CSAF declared an uncovered monitored product!
         self.assertEqual(app.advisory_count(scope='covered', state='inbox'), 1)
         self.assertEqual(app.advisory_count(scope='covered', state='auto_archived'), 0)
+
+    def test_csaf_branch_fallback_resolves_missing_cpe_products_and_supports_product_aliases(self):
+        # Mirrors F5 K000163946 (CVE-2026-121805): BIG-IP CNF has vendor/product_name branches but NO CPE!
+        cve = cna_cve('CVE-2026-121805', [{'vendor': 'F5', 'product': 'BIG-IP', 'defaultStatus': 'affected'}])
+        self._sync_nvd([cve])
+        app.add_coverage('f5')
+        app.add_rule('exclude', 'f5', 'big-ip_next*', reason='Not deployed')
+        app.add_rule('exclude', 'f5', 'big-ip_policy_enforcement_manager', reason='Not deployed')
+
+        csaf_doc = {
+            'document': {
+                'title': 'F5 Advisory K000163946',
+                'tracking': {'id': 'K000163946', 'status': 'final', 'current_release_date': '2026-11-20T00:00:00Z'},
+                'publisher': {'name': 'F5, Inc.'},
+            },
+            'product_tree': {
+                'branches': [{
+                    'category': 'vendor',
+                    'name': 'F5, Inc.',
+                    'branches': [
+                        {
+                            'category': 'product_name',
+                            'name': 'BIG-IP CNF',
+                            'branches': [{
+                                'category': 'product_version_range',
+                                'name': 'vers:generic/>=2.4.0|<=2.4.2',
+                                'product': {'name': 'BIG-IP CNF 2.4.0 - 2.4.2', 'product_id': '1'},
+                            }],
+                        },
+                        {
+                            'category': 'product_name',
+                            'name': 'BIG-IP PEM',
+                            'branches': [{
+                                'category': 'product_version_range',
+                                'name': 'vers:generic/>=17.5.0|<=17.5.1',
+                                'product': {
+                                    'name': 'BIG-IP PEM 17.5',
+                                    'product_id': '2',
+                                    'product_identification_helper': {
+                                        'cpe': 'cpe:2.3:a:f5:big-ip_policy_enforcement_manager:*:*:*:*:*:*:*:*',
+                                    },
+                                },
+                            }],
+                        },
+                    ],
+                }],
+            },
+            'vulnerabilities': [{'cve': 'CVE-2026-121805', 'product_status': {'known_affected': ['1', '2']}}],
+        }
+        app.ingest_csaf_document(csaf_doc, {'id': None, 'name': 'F5'}, 'https://f5.example/k000163946.json')
+
+        # BIG-IP CNF is now resolved to f5/big-ip_cnf instead of (None, None)!
+        prods = {(p['vendor'], p['product']) for p in app.advisory_products('CVE-2026-121805')}
+        self.assertIn(('f5', 'big-ip_cnf'), prods)
+        self.assertIn(('f5', 'big-ip_policy_enforcement_manager'), prods)
+        self.assertEqual(app.uncovered_by_cve(['CVE-2026-121805']), {'CVE-2026-121805': ['f5/big-ip_cnf']})
+
+        # Aliasing big-ip_cnf -> big-ip_next immediately re-indexes CSAF and auto-files under big-ip_next*!
+        reindexed = app.add_product_alias('f5', 'big-ip_cnf', 'big-ip_next', reason='CNF is BIG-IP Next')
+        self.assertEqual(reindexed, 1)
+        self.assertEqual(app.advisory_count(scope='covered', state='auto_archived'), 1)
+        self.assertEqual(app.advisory_count(scope='covered', state='inbox'), 0)
+
+    def test_csaf_known_not_affected_sibling_doc_does_not_poison_auto_filing(self):
+        # Two CSAF docs for the same CVE: Doc A has excluded product; Doc B declares only known_not_affected.
+        cve = cna_cve('CVE-2025-4673', [{'vendor': 'VendorX', 'product': 'Lib', 'defaultStatus': 'affected'}])
+        self._sync_nvd([cve])
+        app.add_coverage('f5')
+        app.add_rule('exclude', 'f5', 'nginx*', reason='Not deployed')
+
+        doc_affected = {
+            'document': {
+                'title': 'F5 NGINX Advisory',
+                'tracking': {'id': 'K1001', 'status': 'final', 'current_release_date': '2026-01-01T00:00:00Z'},
+                'publisher': {'name': 'F5, Inc.'},
+            },
+            'product_tree': {
+                'full_product_names': [{
+                    'product_id': 'NGX',
+                    'name': 'NGINX Plus',
+                    'product_identification_helper': {'cpe': 'cpe:2.3:a:f5:nginx_plus:*:*:*:*:*:*:*:*'},
+                }],
+            },
+            'vulnerabilities': [{'cve': 'CVE-2025-4673', 'product_status': {'known_affected': ['NGX']}}],
+        }
+        doc_not_affected = {
+            'document': {
+                'title': 'F5 BIG-IP Not Affected',
+                'tracking': {'id': 'K1002', 'status': 'final', 'current_release_date': '2026-01-02T00:00:00Z'},
+                'publisher': {'name': 'F5, Inc.'},
+            },
+            'product_tree': {
+                'full_product_names': [{
+                    'product_id': 'BIGIP',
+                    'name': 'BIG-IP',
+                    'product_identification_helper': {'cpe': 'cpe:2.3:a:f5:big-ip:*:*:*:*:*:*:*:*'},
+                }],
+            },
+            'vulnerabilities': [{'cve': 'CVE-2025-4673', 'product_status': {'known_not_affected': ['BIGIP']}}],
+        }
+        app.ingest_csaf_document(doc_affected, {'id': None, 'name': 'F5'}, 'https://f5.example/k1001.json')
+        app.ingest_csaf_document(doc_not_affected, {'id': None, 'name': 'F5'}, 'https://f5.example/k1002.json')
+        self.assertEqual(app.advisory_count(scope='covered', state='auto_archived'), 1)
+        self.assertEqual(app.advisory_count(scope='covered', state='inbox'), 0)
 
 
 class EnrichmentApiTest(unittest.TestCase):
