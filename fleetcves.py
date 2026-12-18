@@ -931,7 +931,7 @@ def _where(search='', vendor='', product='', severity='', state='inbox', scope='
         if product:
             terms.append('instr(lower(ap.product),lower(?))>0')
             params.append(product)
-        clause.append('EXISTS (SELECT 1 FROM advisory_products ap WHERE ' + ' AND '.join(terms) + ')')
+        clause.append('EXISTS (SELECT 1 FROM advisory_products ap WHERE ' + ' AND '.join(terms) + ')')  # noqa: S608
     if severity:
         clause.append('c.severity=?')
         params.append(severity)

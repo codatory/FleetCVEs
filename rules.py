@@ -2,7 +2,6 @@
 
 import re
 
-
 _NUMERIC = re.compile(r"[0-9]+(?:\.[0-9]+)*\Z")
 _MAX_DEPTH = 64
 

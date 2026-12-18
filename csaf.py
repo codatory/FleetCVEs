@@ -108,7 +108,7 @@ def fetch(
         try:
             validate_url(url, allow_private_host=allow_private_host, resolve_dns=True)
             _pace(1.0)
-            with opener.open(Request(url, headers=headers), timeout=timeout) as response:
+            with opener.open(Request(url, headers=headers), timeout=timeout) as response:  # noqa: S310 (URL validated above)
                 data: bytes = response.read(max_bytes + 1)
                 if len(data) > max_bytes:
                     raise ValueError(f'Response from {url} exceeded {max_bytes} bytes')

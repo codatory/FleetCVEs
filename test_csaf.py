@@ -279,7 +279,7 @@ class CsafTest(unittest.TestCase):
         self.assertEqual(app.advisories(state='all')[0]['id'], 'RHSA-2026:0001')
 
     def test_same_cve_from_nvd_and_csaf_produces_one_merged_record(self):
-        provider = self.add_provider()
+        self.add_provider()
         document = csaf_document()
         with patch.object(csaf, 'fetch', self.fake_fetch(
                 changes=changes_csv([('2026-01-02T00:00:00+00:00', '2026/doc.json')]),
@@ -389,7 +389,7 @@ class CsafTest(unittest.TestCase):
         self.assertEqual(app.advisory_count(), 1)
 
     def test_nvd_record_without_configurations_falls_back_to_csaf_evidence(self):
-        provider = self.add_provider()
+        self.add_provider()
         document = csaf_document()
         with patch.object(csaf, 'fetch', self.fake_fetch(
                 changes=changes_csv([('2026-01-02T00:00:00+00:00', '2026/doc.json')]),
