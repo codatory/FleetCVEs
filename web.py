@@ -730,6 +730,7 @@ def index():
         completed_refresh()
     def refresh_coverage_views():
         show_coverage.refresh()
+        show_rules.refresh()
         inbox_refresh()
         archive_refresh()
         completed_refresh()

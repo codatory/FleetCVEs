@@ -121,6 +121,30 @@ class EvaluateTest(unittest.TestCase):
             node = {'operator': 'OR', 'children': [node]}
         self.assertIsNone(evaluate({'configurations': [{'nodes': [node]}]}, [rule(1)]))
 
+    def test_monitored_vendors_ignore_unmonitored_vendors_when_rule_matches(self):
+        mixed = advisory(
+            match(cpe(vendor='f5', product='nginx_plus')),
+            match(cpe(vendor='redhat', product='enterprise_linux')),
+        )
+        f5_rule = rule(7, vendor='f5', product='nginx_plus', reason='Not used')
+        # Without monitored vendors, the uncovered redhat CPE blocks auto-filing.
+        self.assertIsNone(evaluate(mixed, [f5_rule]))
+        # With only f5 monitored, all monitored matches are covered so it auto-files.
+        result = evaluate(mixed, [f5_rule], monitored_vendors={'f5'})
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0], [7])
+        self.assertIn('unmonitored vendor(s) not evaluated: redhat', result[1])
+        # Unmonitored-only advisories must NEVER auto-file without a matching rule.
+        redhat_only = advisory(match(cpe(vendor='redhat', product='enterprise_linux')))
+        self.assertIsNone(evaluate(redhat_only, [f5_rule], monitored_vendors={'f5'}))
+        # An uncovered product on a monitored vendor still blocks auto-filing.
+        partial_f5 = advisory(
+            match(cpe(vendor='f5', product='nginx_plus')),
+            match(cpe(vendor='f5', product='big-ip_ltm')),
+            match(cpe(vendor='redhat', product='enterprise_linux')),
+        )
+        self.assertIsNone(evaluate(partial_f5, [f5_rule], monitored_vendors={'f5'}))
+
 
 class EvaluateCsafTest(unittest.TestCase):
     def _doc(self, vulnerabilities, product_tree=None):
@@ -219,6 +243,27 @@ class EvaluateCsafTest(unittest.TestCase):
         doc = self._doc([{'cve': 'CVE-2026-0006', 'product_status': {'known_affected': ['leaf']}}],
                         product_tree={'branches': [branch]})
         self.assertIsNone(evaluate_csaf(doc, [rule(1)]))
+
+    def test_csaf_monitored_vendors_ignore_unmonitored_but_keep_unidentified_in_inbox(self):
+        tree = {'branches': [
+            {'name': 'Nginx', 'product': {'name': 'Nginx', 'product_id': 'n1',
+                'product_identification_helper': {'cpe': 'cpe:2.3:a:f5:nginx:1.0:*:*:*:*:*:*:*'}}},
+            {'name': 'RHEL', 'product': {'name': 'RHEL', 'product_id': 'r1',
+                'product_identification_helper': {'cpe': 'cpe:2.3:o:redhat:enterprise_linux:9.0:*:*:*:*:*:*:*'}}},
+        ]}
+        doc = self._doc([{'cve': 'CVE-2026-0007', 'product_status': {'known_affected': ['n1', 'r1']}}], product_tree=tree)
+        f5_rule = rule(1, vendor='f5', product='nginx', reason='Not used')
+        self.assertIsNone(evaluate_csaf(doc, [f5_rule]))
+        result = evaluate_csaf(doc, [f5_rule], monitored_vendors={'f5'})
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0], [1])
+        self.assertIn('unmonitored vendor(s) not evaluated: redhat', result[1])
+        # Unidentified product still blocks auto-filing even with monitored_vendors set.
+        unidentified = self._doc(
+            [{'cve': 'CVE-2026-0008', 'product_status': {'known_affected': ['n1', 'unknown-id']}}],
+            product_tree=tree,
+        )
+        self.assertIsNone(evaluate_csaf(unidentified, [f5_rule], monitored_vendors={'f5'}))
 
 
 if __name__ == '__main__':

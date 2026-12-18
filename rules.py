@@ -152,12 +152,25 @@ def _affected_range(match, parts):
     return f'version {parts[5]}'
 
 
-def evaluate(cve: dict, rules: list[dict]) -> tuple[list[int], str] | None:
-    """Return rule ids and reasons only when every vulnerable match is safely excluded."""
+def evaluate(
+    cve: dict[str, Any],
+    rules: list[dict[str, Any]],
+    monitored_vendors: set[str] | None = None,
+) -> tuple[list[int], str] | None:
+    """Return rule ids and reasons only when every relevant vulnerable match is safely excluded.
+
+    When monitored_vendors is non-empty, uncovered matches belonging to non-monitored vendors
+    do not block auto-filing as long as at least one rule matches a vulnerable product (so
+    unmonitored-only advisories are never auto-filed).
+    """
     matches = _vulnerable_matches(cve)
     if matches is None:
         return None
-    applied, explanations = [], []
+    monitored = {vendor.casefold() for vendor in monitored_vendors} if monitored_vendors else None
+    applied: list[int] = []
+    explanations: list[str] = []
+    unmonitored: list[str] = []
+    unmonitored_seen: set[str] = set()
     for match, parts in matches:
         covered = None
         for rule in rules:
@@ -176,6 +189,13 @@ def evaluate(cve: dict, rules: list[dict]) -> tuple[list[int], str] | None:
             covered = rule, rule_id
             break
         if covered is None:
+            vendor_name = parts[3]
+            if monitored and vendor_name not in ('*', '-') and vendor_name.casefold() not in monitored:
+                key = vendor_name.casefold()
+                if key not in unmonitored_seen:
+                    unmonitored_seen.add(key)
+                    unmonitored.append(vendor_name)
+                continue
             return None
         rule, rule_id = covered
         if rule_id not in applied:
@@ -194,6 +214,10 @@ def evaluate(cve: dict, rules: list[dict]) -> tuple[list[int], str] | None:
             text += f': {reason}'
         if text not in explanations:
             explanations.append(text)
+    if not applied:
+        return None
+    if unmonitored:
+        explanations.append(f"unmonitored vendor(s) not evaluated: {', '.join(unmonitored)}")
     return applied, '; '.join(explanations)
 
 
@@ -407,20 +431,29 @@ def _csaf_affected_products(document):
     return entries
 
 
-def evaluate_csaf(document, rules):
-    """Return rule ids and reasons only when every known-affected CSAF product is safely excluded.
+def evaluate_csaf(
+    document: dict[str, Any],
+    rules: list[dict[str, Any]],
+    monitored_vendors: set[str] | None = None,
+) -> tuple[list[int], str] | None:
+    """Return rule ids and reasons only when every relevant affected CSAF product is safely excluded.
 
-    Mirrors evaluate(): the advisory auto-files only when each affected product is covered.
-    Version-based rules (baseline and 'older' exclusions) rely on fixed-version inference:
-    a numeric vendor_fix remediation version F bounds the affected line (fixed in F means
-    the affected versions lie below F), so F at or below the rule's minimum/cutoff covers
+    Mirrors evaluate(): the advisory auto-files only when each monitored affected product is
+    covered and at least one rule matches. Unidentified products always keep the advisory in
+    the Inbox. Version-based rules (baseline and 'older' exclusions) rely on fixed-version
+    inference: a numeric vendor_fix remediation version F bounds the affected line (fixed in F
+    means the affected versions lie below F), so F at or below the rule's minimum/cutoff covers
     the advisory. Unparseable versions, ambiguous fixes, and unidentified products stay
     in the Inbox.
     """
     entries = _csaf_affected_products(document)
     if not entries:
         return None
-    applied, explanations = [], []
+    monitored = {vendor.casefold() for vendor in monitored_vendors} if monitored_vendors else None
+    applied: list[int] = []
+    explanations: list[str] = []
+    unmonitored: list[str] = []
+    unmonitored_seen: set[str] = set()
     for entry in entries:
         vendor, product, fixed = entry['vendor'], entry['product'], entry['fixed']
         if not vendor or not product:
@@ -453,6 +486,12 @@ def evaluate_csaf(document, rules):
             covered = rule, rule_id
             break
         if covered is None:
+            if monitored and vendor.casefold() not in monitored:
+                key = vendor.casefold()
+                if key not in unmonitored_seen:
+                    unmonitored_seen.add(key)
+                    unmonitored.append(vendor)
+                continue
             return None
         rule, rule_id = covered
         if rule_id not in applied:
@@ -471,4 +510,8 @@ def evaluate_csaf(document, rules):
             text += f': {reason}'
         if text not in explanations:
             explanations.append(text)
+    if not applied:
+        return None
+    if unmonitored:
+        explanations.append(f"unmonitored vendor(s) not evaluated: {', '.join(unmonitored)}")
     return applied, '; '.join(explanations)

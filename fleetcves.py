@@ -235,6 +235,12 @@ def initialize() -> None:
             db.execute('''INSERT OR IGNORE INTO triage(cve_id,notes)
                 SELECT cve_id, group_concat(cpe_name || ': ' || status, '; ')
                 FROM findings WHERE status IS NOT NULL GROUP BY cve_id''')
+        if not db.execute("SELECT 1 FROM metadata WHERE key='coverage_scoped_rules_v1'").fetchone():
+            monitored = _monitored(db)
+            active = _enabled(db)
+            if monitored and active:
+                _reevaluate_ruled_advisories(db, active, monitored)
+            db.execute("INSERT INTO metadata VALUES ('coverage_scoped_rules_v1','1')")
     _restrict_file(DB_PATH)
     _restrict_file(Path(f'{DB_PATH}-wal'))
     _restrict_file(Path(f'{DB_PATH}-shm'))
@@ -313,23 +319,34 @@ def _matches(cve):
                    if parts[3] not in ('*', '-') and parts[4] not in ('*', '-')})
 
 
-def _enabled(db):
+def _enabled(db: sqlite3.Connection) -> list[dict[str, Any]]:
     return [dict(row) for row in db.execute('SELECT * FROM rules WHERE enabled=1 ORDER BY id')]
 
 
-def _evaluate(db: sqlite3.Connection, ident: str, raw: bytes | str | None, rules: list[dict[str, Any]]) -> tuple[list[int], str] | None:
+def _monitored(db: sqlite3.Connection) -> set[str]:
+    return {row['vendor'].casefold() for row in db.execute('SELECT vendor FROM coverage')}
+
+
+def _evaluate(
+    db: sqlite3.Connection,
+    ident: str,
+    raw: bytes | str | None,
+    rules: list[dict[str, Any]],
+    monitored: set[str] | None = None,
+) -> tuple[list[int], str] | None:
     """Dispatch automatic filing on the stored record's shape.
 
     CSAF records use the CSAF engine. NVD configurations remain authoritative for
     merged records; only an NVD record without configurations falls back to linked
     CSAF evidence, and then only when every non-superseded document agrees.
     """
+    monitored_set = _monitored(db) if monitored is None else monitored
     document = _load_raw(raw)
     if isinstance(document, dict) and 'document' in document:
-        return evaluate_csaf(document, rules)
+        return evaluate_csaf(document, rules, monitored_set)
     if not isinstance(document, dict):
         return None
-    result = evaluate(document, rules)
+    result = evaluate(document, rules, monitored_set)
     if result is None and not document.get('configurations'):
         documents = []
         for (doc_raw,) in db.execute(
@@ -340,7 +357,7 @@ def _evaluate(db: sqlite3.Connection, ident: str, raw: bytes | str | None, rules
             parsed = _load_raw(doc_raw)
             if isinstance(parsed, dict):
                 documents.append(parsed)
-        results = [evaluate_csaf(item, rules) for item in documents]
+        results = [evaluate_csaf(item, rules, monitored_set) for item in documents]
         if results and all(item is not None for item in results):
             ids = sorted({rule_id for item in results if item is not None for rule_id in item[0]})
             reason = '; '.join(dict.fromkeys(part for item in results if item is not None for part in item[1].split('; ')))
@@ -348,12 +365,18 @@ def _evaluate(db: sqlite3.Connection, ident: str, raw: bytes | str | None, rules
     return result
 
 
-def _decision(db: sqlite3.Connection, ident: str, raw: bytes | str | None, rules: list[dict[str, Any]]) -> None:
+def _decision(
+    db: sqlite3.Connection,
+    ident: str,
+    raw: bytes | str | None,
+    rules: list[dict[str, Any]],
+    monitored: set[str] | None = None,
+) -> None:
     """Update automatic filing for an advisory while keeping triage sparse (no empty inbox rows)."""
     record = db.execute('SELECT notes,completed_at,disposition,rule_ids FROM triage WHERE cve_id=?', (ident,)).fetchone()
     if record and (record['completed_at'] or record['disposition'] == 'verified'):
         return
-    result = _evaluate(db, ident, raw, rules)
+    result = _evaluate(db, ident, raw, rules, monitored)
     ids, reason = result if result else (None, None)
     if ids:
         db.execute('''INSERT INTO triage(cve_id,rule_ids,reason,evaluated_at) VALUES (?,?,?,?)
@@ -396,6 +419,7 @@ def sync_advisories(on_progress=None):
                     raise ValueError('NVD returned an incomplete advisory page')
                 with database() as db:
                     active = _enabled(db)
+                    monitored = _monitored(db)
                     for item in items:
                         cve = item.get('cve') if isinstance(item, dict) else None
                         if not isinstance(cve, dict):
@@ -427,7 +451,7 @@ def sync_advisories(on_progress=None):
                         db.execute('DELETE FROM advisory_products WHERE cve_id=?', (ident,))
                         db.executemany('INSERT OR IGNORE INTO advisory_products VALUES (?,?,?)', ((ident, v, p) for v, p in matches))
                         _reindex_csaf_products(db, ident)
-                        _decision(db, ident, raw, active)
+                        _decision(db, ident, raw, active, monitored)
                     if not start:
                         db.execute("INSERT INTO metadata VALUES ('advisory_crawl_started', ?) ON CONFLICT(key) DO NOTHING", (crawl_started,))
                         db.execute("INSERT INTO metadata VALUES ('advisory_page_index', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(index + len(items)),))
@@ -564,6 +588,7 @@ def ingest_csaf_document(document: dict[str, Any], provider: dict[str, Any], url
     packed = _pack_raw(raw)
     with database() as db:
         active = _enabled(db)
+        monitored = _monitored(db)
         stored = db.execute('SELECT id, raw FROM csaf_documents WHERE doc_key=?', (doc_key,)).fetchone()
         if stored and _unpack_raw(stored['raw']) == raw:
             return False
@@ -616,11 +641,11 @@ def ingest_csaf_document(document: dict[str, Any], provider: dict[str, Any], url
                 if not row:
                     continue
                 _reindex_advisory_products(db, cve_id)
-                _decision(db, cve_id, row['raw'], active)
+                _decision(db, cve_id, row['raw'], active, monitored)
         else:
             db.execute('INSERT OR IGNORE INTO csaf_document_cves(doc_id, cve_id) VALUES (?, ?)', (doc_id, ident))
             _reindex_advisory_products(db, ident)
-            _decision(db, ident, db.execute('SELECT raw FROM cves WHERE id=?', (ident,)).fetchone()['raw'], active)
+            _decision(db, ident, db.execute('SELECT raw FROM cves WHERE id=?', (ident,)).fetchone()['raw'], active, monitored)
         return True
 
 
@@ -749,6 +774,7 @@ def reconcile_csaf() -> int:
     merged = 0
     with database() as db:
         active = _enabled(db)
+        monitored = _monitored(db)
         pending = db.execute('''SELECT d.id AS doc_id, d.cve_id AS owner, j.value AS cve
             FROM csaf_documents d, json_each(d.cve_ids) j
             JOIN cves target ON target.id = j.value AND target.sources LIKE '%nvd%'
@@ -780,7 +806,7 @@ def reconcile_csaf() -> int:
             row = db.execute('SELECT raw FROM cves WHERE id=?', (cve,)).fetchone()
             if row:
                 _reindex_advisory_products(db, cve)
-                _decision(db, cve, row['raw'], active)
+                _decision(db, cve, row['raw'], active, monitored)
     if merged:
         log.info('CSAF reconciliation linked %s document/CVE pair(s) into NVD advisories', merged)
     return merged
@@ -819,6 +845,61 @@ def sync_all(force: bool = False, on_progress: Callable[..., Any] | None = None)
     return results
 
 
+def _reevaluate_ruled_advisories(
+    db: sqlite3.Connection,
+    active: list[dict[str, Any]],
+    monitored: set[str],
+) -> None:
+    """Re-evaluate non-reviewed advisories mentioning any enabled rule's product."""
+    rows_to_check = db.execute('''SELECT DISTINCT c.id, c.raw FROM advisory_products ap
+        JOIN rules r ON r.enabled=1 AND ap.vendor=r.vendor AND ap.product=r.product
+        JOIN cves c ON c.id=ap.cve_id
+        LEFT JOIN triage t ON t.cve_id=c.id
+        WHERE t.completed_at IS NULL AND t.disposition IS NULL''').fetchall()
+    for row in rows_to_check:
+        _decision(db, row['id'], row['raw'], active, monitored)
+
+
+def _reevaluate_coverage_change(
+    db: sqlite3.Connection,
+    vendor: str,
+    before: set[str],
+    after: set[str],
+) -> None:
+    """Re-evaluate only the advisories whose automatic filing can change after a coverage update."""
+    active = _enabled(db)
+    if not before:
+        # Transitioned from unrestricted (0 monitored vendors) to scoped coverage.
+        if active:
+            _reevaluate_ruled_advisories(db, active, after)
+    elif not after:
+        # Transitioned back to unrestricted: re-check currently auto-archived advisories.
+        for row in db.execute('''SELECT c.id, c.raw FROM triage t
+                JOIN cves c ON c.id=t.cve_id
+                WHERE t.completed_at IS NULL AND t.rule_ids IS NOT NULL''').fetchall():
+            _decision(db, row['id'], row['raw'], active, after)
+    elif vendor.casefold() in after:
+        # Added a monitored vendor: reopen any auto-archived advisory that references it.
+        for row in db.execute('''SELECT DISTINCT c.id, c.raw FROM advisory_products ap
+                JOIN triage t ON t.cve_id=ap.cve_id
+                JOIN cves c ON c.id=ap.cve_id
+                WHERE ap.vendor=? AND t.completed_at IS NULL AND t.rule_ids IS NOT NULL''', (vendor,)).fetchall():
+            _decision(db, row['id'], row['raw'], active, after)
+    else:
+        # Removed a monitored vendor while others remain: advisories referencing it + an active rule may now auto-file.
+        if active:
+            for row in db.execute('''SELECT DISTINCT c.id, c.raw FROM advisory_products ap
+                    JOIN cves c ON c.id=ap.cve_id
+                    LEFT JOIN triage t ON t.cve_id=c.id
+                    WHERE ap.vendor=? AND t.completed_at IS NULL AND t.disposition IS NULL
+                    AND EXISTS (
+                        SELECT 1 FROM advisory_products ap2
+                        JOIN rules r ON r.enabled=1 AND ap2.vendor=r.vendor AND ap2.product=r.product
+                        WHERE ap2.cve_id=c.id
+                    )''', (vendor,)).fetchall():
+                _decision(db, row['id'], row['raw'], active, after)
+
+
 def coverage():
     return rows('SELECT vendor FROM coverage ORDER BY vendor COLLATE NOCASE')
 
@@ -828,12 +909,20 @@ def add_coverage(vendor):
     if not vendor:
         raise ValueError('Vendor is required')
     with database() as db:
+        before = _monitored(db)
         db.execute('INSERT OR IGNORE INTO coverage VALUES (?)', (vendor,))
+        after = _monitored(db)
+        if before != after:
+            _reevaluate_coverage_change(db, vendor, before, after)
 
 
 def remove_coverage(vendor):
     with database() as db:
+        before = _monitored(db)
         db.execute('DELETE FROM coverage WHERE vendor=?', (vendor,))
+        after = _monitored(db)
+        if before != after:
+            _reevaluate_coverage_change(db, vendor, before, after)
 
 
 def rules_list():
@@ -845,12 +934,13 @@ def rules_list():
 
 def reevaluate(db, vendor, product):
     active = _enabled(db)
+    monitored = _monitored(db)
     for row in db.execute('''SELECT c.id,c.raw FROM advisory_products ap
                              JOIN cves c ON c.id=ap.cve_id
                              LEFT JOIN triage t ON t.cve_id=c.id
                              WHERE ap.vendor=? AND ap.product=?
                              AND t.completed_at IS NULL AND t.disposition IS NULL''', (vendor, product)):
-        _decision(db, row['id'], row['raw'], active)
+        _decision(db, row['id'], row['raw'], active, monitored)
 
 
 def add_rule(kind, vendor, product, branch='', minimum_version='', reason=''):

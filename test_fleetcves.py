@@ -226,6 +226,38 @@ class AdvisoryTest(unittest.TestCase):
         app.remove_coverage('acme')
         self.assertEqual(app.advisory_count(scope='covered'), 0)
 
+    def test_coverage_changes_reevaluate_mixed_vendor_auto_filing(self):
+        mixed = advisory(
+            'CVE-2026-123007',
+            matches=[
+                {'vulnerable': True, 'criteria': 'cpe:2.3:a:f5:nginx_plus:*:*:*:*:*:*:*:*'},
+                {'vulnerable': True, 'criteria': 'cpe:2.3:o:redhat:enterprise_linux:9.0:*:*:*:*:*:*:*'},
+            ],
+        )
+        redhat_only = advisory(
+            'CVE-2026-999999',
+            matches=[{'vulnerable': True, 'criteria': 'cpe:2.3:o:redhat:enterprise_linux:9.0:*:*:*:*:*:*:*'}],
+        )
+        self.sync(mixed, redhat_only)
+        app.add_rule('exclude', 'f5', 'nginx_plus', reason='Not used')
+        # With no monitored vendors configured, redhat blocks auto-filing of the mixed CVE.
+        self.assertEqual(app.advisory_count(state='auto_archived'), 0)
+        # Adding f5 to coverage immediately auto-files the mixed CVE, leaving redhat-only untouched.
+        app.add_coverage('f5')
+        archived = app.advisories(state='auto_archived')
+        self.assertEqual([item['id'] for item in archived], ['CVE-2026-123007'])
+        self.assertIn('unmonitored vendor(s) not evaluated: redhat', archived[0]['reason'])
+        self.assertEqual([item['id'] for item in app.advisories(state='inbox')], ['CVE-2026-999999'])
+        # Adding redhat to coverage immediately reopens the mixed CVE into the Inbox.
+        app.add_coverage('redhat')
+        self.assertEqual(app.advisory_count(state='auto_archived'), 0)
+        self.assertEqual(app.advisory_count(state='inbox', scope='covered'), 2)
+        # Removing redhat from coverage re-files the mixed CVE; removing the last vendor reopens it.
+        app.remove_coverage('redhat')
+        self.assertEqual([item['id'] for item in app.advisories(state='auto_archived')], ['CVE-2026-123007'])
+        app.remove_coverage('f5')
+        self.assertEqual(app.advisory_count(state='auto_archived'), 0)
+
     def test_source_correction_reindexes_pairs_and_preserves_unmapped(self):
         self.sync(advisory())
         self.sync(advisory(matches=[{'vulnerable': True, 'criteria': 'cpe:2.3:a:other:router:*:*:*:*:*:*:*:*'}],
