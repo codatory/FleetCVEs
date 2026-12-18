@@ -570,8 +570,16 @@ class EvaluateCsafTest(unittest.TestCase):
         self.assertIsNone(evaluate_csaf(doc_x_range, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='11.3.9')]))
         self.assertIsNotNone(evaluate_csaf(doc_x_range, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='11.4.0')]))
 
-        # Unbounded 'and later', inverted ranges, and unknown suffixes MUST remain conservative (Inbox)
-        for unsafe in ('11.4.1 HF8 and later', '11.5.0, all', '12.0.0 - 11.0.0', '17.1.3.6-ENG'):
+        # 'X.Y.Z HF<n> and later' conservatively covers the entire major.minor branch (< X.(Y+1)):
+        # any 11.4.* stays in Inbox, while 11.5.0 or 17.1.3.6 auto-files.
+        doc_hf_later = make_ver_doc('11.4.0 HF3 and later')
+        self.assertIsNone(evaluate_csaf(doc_hf_later, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='11.4.0')]))
+        self.assertIsNone(evaluate_csaf(doc_hf_later, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='11.4.9')]))
+        self.assertIsNotNone(evaluate_csaf(doc_hf_later, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='11.5.0')]))
+        self.assertIsNotNone(evaluate_csaf(doc_hf_later, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='17.1.3.6')]))
+
+        # Bare 'and later' (without HF), inverted ranges, and unknown suffixes MUST remain conservative (Inbox)
+        for unsafe in ('11.4.0 and later', '11.5.0, all', '12.0.0 - 11.0.0', '17.1.3.6-ENG'):
             doc = make_ver_doc(unsafe)
             self.assertIsNone(evaluate_csaf(doc, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='17.1.3.6')]), unsafe)
 

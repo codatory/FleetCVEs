@@ -16,6 +16,10 @@ _CSAF_HOTFIX_VER = re.compile(
     r"([0-9]+(?:\.[0-9]+)*)(?:\s+HF\s*[0-9]+|\s*\(\s*HF\s*[0-9]+\s+and\s+earlier\s*\))\Z",
     re.IGNORECASE,
 )
+_CSAF_HOTFIX_LATER_VER = re.compile(
+    r"([0-9]+\.[0-9]+(?:\.[0-9]+)*)\s+HF\s*[0-9]+\s+and\s+later\Z",
+    re.IGNORECASE,
+)
 _CSAF_BARE_HOTFIX = re.compile(r"HF\s*[0-9]+\Z", re.IGNORECASE)
 _CSAF_RANGE_SPLIT = re.compile(r"\s+-\s+")
 _SLUG_NON_IDENT = re.compile(r"[^a-z0-9._-]+")
@@ -835,6 +839,14 @@ def _parse_csaf_product_version_ranges(text: str) -> list[_Bounds] | None:
             return None
         sides = _CSAF_RANGE_SPLIT.split(part)
         if len(sides) == 1:
+            later_hit = _CSAF_HOTFIX_LATER_VER.fullmatch(sides[0])
+            if later_hit:
+                ver = _version(later_hit.group(1))
+                if ver is None or len(ver) < 2:
+                    return None
+                # Conservatively cover the rest of the major.minor line (< major.(minor+1)).
+                intervals.append((ver, False, (ver[0], ver[1] + 1), True))
+                continue
             ep = _parse_csaf_version_endpoint(sides[0])
             if ep is None:
                 return None

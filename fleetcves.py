@@ -544,7 +544,7 @@ def initialize() -> None:
                     if fresh_db:
                         conn.execute("INSERT OR IGNORE INTO metadata(key, value) VALUES ('enrich_backfill_v2_done', '1')")
                         conn.execute("INSERT OR IGNORE INTO metadata(key, value) VALUES ('enrich_csaf_v2_done', '1')")
-                        conn.execute("INSERT OR IGNORE INTO metadata(key, value) VALUES ('csaf_version_envelopes_v1', '1')")
+                        conn.execute("INSERT OR IGNORE INTO metadata(key, value) VALUES ('csaf_version_envelopes_v2', '1')")
                     version = 2
                 violations = conn.execute('PRAGMA foreign_key_check').fetchall()
                 if violations:
@@ -557,10 +557,10 @@ def initialize() -> None:
                 raise
             conn.execute('PRAGMA foreign_keys = ON')
             conn.execute('PRAGMA optimize=0x10002')
-        if not conn.execute("SELECT 1 FROM metadata WHERE key='csaf_version_envelopes_v1'").fetchone():
+        if not conn.execute("SELECT 1 FROM metadata WHERE key='csaf_version_envelopes_v2'").fetchone():
             conn.execute('BEGIN IMMEDIATE')
             try:
-                if not conn.execute("SELECT 1 FROM metadata WHERE key='csaf_version_envelopes_v1'").fetchone():
+                if not conn.execute("SELECT 1 FROM metadata WHERE key='csaf_version_envelopes_v2'").fetchone():
                     active = _enabled(conn)
                     rule_vendors = sorted({r['vendor'] for r in active})
                     if rule_vendors:
@@ -579,7 +579,7 @@ def initialize() -> None:
                             rule_vendors,
                         ).fetchall():
                             _decision(conn, row['id'], row['raw'], active, monitored, v_aliases, p_aliases)
-                    conn.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES ('csaf_version_envelopes_v1', '1')")
+                    conn.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES ('csaf_version_envelopes_v2', '1')")
                 conn.execute('COMMIT')
             except BaseException:
                 if conn.in_transaction:

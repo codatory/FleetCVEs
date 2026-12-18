@@ -1918,12 +1918,17 @@ def index():
                                         ui.button('Remove', on_click=lambda _, p=provider: change(lambda: store.remove_csaf_provider(p['id']), show_providers.refresh)).props('outline dense no-caps size=sm color=negative')
                     show_providers()
 
-    def refresh_all_views() -> None:
-        selected = tabs.value
+    def _tab_name(val: Any) -> str:
+        if hasattr(val, '_props') and 'name' in val._props:
+            return str(val._props['name'])
+        return str(val or '')
+
+    def refresh_tab_by_value(val: Any) -> None:
+        selected = _tab_name(val) or inbox_tab._props['name']
         if selected == inbox_tab._props['name']:
             inbox_refresh()
         elif selected == history_tab._props['name']:
-            if archived_tabs.value == completed._props['name']:
+            if _tab_name(archived_tabs.value) == completed._props['name']:
                 completed_refresh()
             else:
                 archive_refresh()
@@ -1931,6 +1936,9 @@ def index():
             show_fleet.refresh()
         elif selected == sources_tab._props['name']:
             show_providers.refresh()
+
+    def refresh_all_views() -> None:
+        refresh_tab_by_value(tabs.value)
         if drawer_state['item'] and detail_drawer.value:
             render_detail_drawer()
 
@@ -1958,22 +1966,8 @@ def index():
 
     ui.timer(5, refresh_after_background_sync)
 
-    def refresh_active_tab(event) -> None:
-        selected = event.value
-        if selected == inbox_tab._props['name']:
-            inbox_refresh()
-        elif selected == history_tab._props['name']:
-            if archived_tabs.value == completed._props['name']:
-                completed_refresh()
-            else:
-                archive_refresh()
-        elif selected == fleet_tab._props['name']:
-            show_fleet.refresh()
-        elif selected == sources_tab._props['name']:
-            show_providers.refresh()
-
-    tabs.on_value_change(refresh_active_tab)
-    archived_tabs.on_value_change(lambda e: completed_refresh() if e.value == completed._props['name'] else archive_refresh())
+    tabs.on_value_change(lambda e: refresh_tab_by_value(e.value))
+    archived_tabs.on_value_change(lambda e: completed_refresh() if _tab_name(e.value) == completed._props['name'] else archive_refresh())
 
 
 def run():
