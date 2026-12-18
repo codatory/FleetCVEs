@@ -17,7 +17,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-py-modules = ["fleetcves", "rules", "web", "csaf"]
+py-modules = ["fleetcves", "rules", "web", "csaf", "enrichment"]
 
 [tool.ruff]
 target-version = "py311"

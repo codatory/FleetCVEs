@@ -475,8 +475,9 @@ class EvaluateCsafTest(unittest.TestCase):
         # Baseline and older rules also work with refined vers: bounds.
         self.assertIsNotNone(evaluate_csaf(doc_fixed, [rule(1, kind='baseline', vendor='f5', product='big-ip', branch='17.1', minimum_version='17.1.3.5')]))
         self.assertIsNone(evaluate_csaf(doc_fixed, [rule(1, kind='baseline', vendor='f5', product='big-ip', branch='17.1', minimum_version='17.1.3.4')]))
+        self.assertIsNotNone(evaluate_csaf(doc_fixed, [rule(1, kind='older', vendor='f5', product='big-ip', minimum_version='17.1.3.5')]))
         self.assertIsNotNone(evaluate_csaf(doc_fixed, [rule(1, kind='exclude', vendor='f5', product='big-ip', minimum_version='17.1.3.5')]))
-        self.assertIsNone(evaluate_csaf(doc_unfixed, [rule(1, kind='exclude', vendor='f5', product='big-ip', minimum_version='17.1.3.5')]))
+        self.assertIsNone(evaluate_csaf(doc_unfixed, [rule(1, kind='older', vendor='f5', product='big-ip', minimum_version='17.1.3.5')]))
 
         # Non-numeric hotfix (e.g. 1.5.4-HR1) must NOT refine <=1.5.4.
         doc_hr = make_f5_doc('vers:generic/>=1.5.0|<=1.5.4', fixed_names=['1.5.4-HR1'])

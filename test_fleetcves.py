@@ -4,6 +4,7 @@ import http.client
 import io
 import json
 import os
+import sqlite3
 import stat
 import sys
 import tempfile
@@ -57,8 +58,9 @@ class AdvisoryTest(unittest.TestCase):
         cve['metrics'] = {'cvssMetricV2': [{'cvssData': {'baseScore': 7.5}, 'baseSeverity': 'HIGH'}]}
         with app.database() as db:
             db.execute("DELETE FROM metadata WHERE key='cvss_v2_severity_v1'")
-            db.execute('INSERT INTO cves(id,description,raw) VALUES (?,?,?)',
-                       (cve['id'], 'legacy', json.dumps(cve)))
+            db.execute('INSERT INTO cves(id,description) VALUES (?,?)', (cve['id'], 'legacy'))
+            db.execute('INSERT INTO advisory_raw(cve_id,raw) VALUES (?,?)', (cve['id'], json.dumps(cve)))
+            db.execute('PRAGMA user_version = 0')
         app.initialize()
         self.assertEqual(app.advisory_count(severity='HIGH', state='all'), 1)
 
@@ -290,16 +292,20 @@ class AdvisoryTest(unittest.TestCase):
 
     def test_legacy_rules_table_migrates_to_support_deployed_and_name(self):
         with app.database() as db:
+            db.execute('DROP TABLE triage_rules')
             db.execute('DROP TABLE rules')
             db.execute('''CREATE TABLE rules (
                 id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('exclude','baseline')),
                 vendor TEXT NOT NULL, product TEXT NOT NULL, branch TEXT,
                 minimum_version TEXT, reason TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1)''')
             db.execute("INSERT INTO rules(id,kind,vendor,product,reason) VALUES (5,'exclude','acme','widget','old')")
+            db.execute("INSERT INTO rules(id,kind,vendor,product,minimum_version,reason) VALUES (6,'exclude','acme','legacy','17.0','retired')")
+            db.execute('PRAGMA user_version = 0')
         app.initialize()
         rid = app.add_rule('deployed', 'acme', 'router', minimum_version='2.0', name='Core')
         rules_by_id = {r['id']: r for r in app.rules_list()}
         self.assertEqual(rules_by_id[5]['product'], 'widget')
+        self.assertEqual(rules_by_id[6]['kind'], 'older')
         self.assertEqual(rules_by_id[rid]['kind'], 'deployed')
         self.assertEqual(rules_by_id[rid]['name'], 'Core')
 
@@ -318,7 +324,9 @@ class AdvisoryTest(unittest.TestCase):
         cve = advisory()
         with app.database() as db:
             db.execute("DELETE FROM metadata WHERE key='advisory_products_v1'")
-            db.execute('INSERT INTO cves(id,description,raw) VALUES (?,?,?)', (cve['id'], 'legacy', json.dumps(cve)))
+            db.execute('INSERT INTO cves(id,description) VALUES (?,?)', (cve['id'], 'legacy'))
+            db.execute('INSERT INTO advisory_raw(cve_id,raw) VALUES (?,?)', (cve['id'], json.dumps(cve)))
+            db.execute('PRAGMA user_version = 0')
         app.initialize()
         app.initialize()
         self.assertEqual(app.advisory_count(vendor='acme', product='router', state='all'), 1)
@@ -331,6 +339,7 @@ class AdvisoryTest(unittest.TestCase):
             db.execute('DELETE FROM advisory_products WHERE cve_id=?', (cve['id'],))
             db.execute("UPDATE cves SET products='' WHERE id=?", (cve['id'],))
             db.execute("DELETE FROM metadata WHERE key='advisory_products_v1'")
+            db.execute('PRAGMA user_version = 0')
         app.initialize()
         self.assertEqual(app.advisories(state='all')[0]['products'], 'acme/router')
 
@@ -339,6 +348,7 @@ class AdvisoryTest(unittest.TestCase):
         with app.database() as db:
             db.execute("UPDATE cves SET products='' WHERE id='CVE-2026-1234'")
             db.execute("DELETE FROM metadata WHERE key='products_text_v1'")
+            db.execute('PRAGMA user_version = 0')
         app.initialize()
         self.assertEqual(app.advisories(state='all')[0]['products'], 'acme/router')
 
@@ -417,7 +427,7 @@ class AdvisoryTest(unittest.TestCase):
         self.sync(advisory('CVE-2026-0001'), advisory('CVE-2026-0002'))
         # Unreviewed inbox advisories must not create empty triage placeholder rows.
         self.assertEqual(app.rows('SELECT COUNT(*) AS n FROM triage')[0]['n'], 0)
-        raw_type = app.rows("SELECT typeof(raw) AS t FROM cves WHERE id='CVE-2026-0001'")[0]['t']
+        raw_type = app.rows("SELECT typeof(raw) AS t FROM advisory_raw WHERE cve_id='CVE-2026-0001'")[0]['t']
         self.assertEqual(raw_type, 'blob')
         self.assertEqual(app.advisory_detail('CVE-2026-0001')['id'], 'CVE-2026-0001')
         # Adding and then clearing notes deletes the empty triage row again.
@@ -431,12 +441,13 @@ class AdvisoryTest(unittest.TestCase):
         with app.database() as db:
             db.execute('CREATE TABLE cpes (name TEXT PRIMARY KEY)')
             db.execute("INSERT INTO cpes VALUES ('cpe:2.3:a:acme:router:1.0:*:*:*:*:*:*:*')")
-            db.execute("INSERT INTO cves(id,description,raw) VALUES (?,?,?)", (cve['id'], cve['descriptions'][0]['value'], json.dumps(cve)))
+            db.execute("INSERT INTO cves(id,description) VALUES (?,?)", (cve['id'], cve['descriptions'][0]['value']))
+            db.execute("INSERT INTO advisory_raw(cve_id,raw) VALUES (?,?)", (cve['id'], json.dumps(cve)))
             db.execute("INSERT INTO triage(cve_id,notes) VALUES (?,'')", (cve['id'],))
         before, after = app.compact_database(drop_legacy=True)
         self.assertGreater(before, 0)
         self.assertGreater(after, 0)
-        self.assertEqual(app.rows("SELECT typeof(raw) AS t FROM cves WHERE id='CVE-2026-0001'")[0]['t'], 'blob')
+        self.assertEqual(app.rows("SELECT typeof(raw) AS t FROM advisory_raw WHERE cve_id='CVE-2026-0001'")[0]['t'], 'blob')
         self.assertEqual(app.rows('SELECT COUNT(*) AS n FROM triage')[0]['n'], 0)
         self.assertEqual(app.rows("SELECT name FROM sqlite_master WHERE type='table' AND name='cpes'"), [])
         self.assertEqual(app.advisory_detail('CVE-2026-0001')['id'], 'CVE-2026-0001')
@@ -466,11 +477,15 @@ class AdvisoryTest(unittest.TestCase):
     def test_legacy_completed_record_is_not_relabelled_as_resolved(self):
         self.sync(advisory())
         with app.database() as db:
-            db.execute('DROP INDEX IF EXISTS triage_verified')
-            db.execute('ALTER TABLE triage DROP COLUMN disposition')
-            db.execute('''INSERT INTO triage(cve_id,completed_at,reviewed_modified) VALUES (?,?,?)
-                ON CONFLICT(cve_id) DO UPDATE SET completed_at=excluded.completed_at,reviewed_modified=excluded.reviewed_modified''',
-                ('CVE-2026-1234', app.now(), '2026-01-01T00:00:00.000Z'))
+            db.execute('DROP TABLE triage_rules')
+            db.execute('DROP TABLE triage')
+            db.execute('''CREATE TABLE triage (
+                cve_id TEXT PRIMARY KEY REFERENCES cves(id), notes TEXT NOT NULL DEFAULT '',
+                completed_at TEXT, reviewed_modified TEXT, rule_ids TEXT,
+                reason TEXT, evaluated_at TEXT)''')
+            db.execute('''INSERT INTO triage(cve_id,completed_at,reviewed_modified) VALUES (?,?,?)''',
+                       ('CVE-2026-1234', app.now(), '2026-01-01T00:00:00.000Z'))
+            db.execute('PRAGMA user_version = 0')
         app.initialize()
         item = app.advisories(state='reviewed')[0]
         self.assertEqual(item['disposition'], 'completed')
@@ -483,10 +498,182 @@ class AdvisoryTest(unittest.TestCase):
             db.execute('CREATE TABLE findings (cpe_name TEXT, cve_id TEXT, status TEXT)')
             db.execute("INSERT INTO cves(id,description) VALUES ('CVE-2026-1234','legacy')")
             db.execute("INSERT INTO findings VALUES ('legacy:router','CVE-2026-1234','patched')")
+            db.execute('PRAGMA user_version = 0')
         app.initialize()
         app.initialize()
         self.assertIn('patched', app.advisories()[0]['notes'])
         self.assertEqual(app.rows('SELECT COUNT(*) AS n FROM findings')[0]['n'], 1)
+
+    def test_indexes_and_query_plans_for_covered_triage_and_csaf(self):
+        with app.database() as db:
+            # Simulate pre-v1 indexes on an upgraded database.
+            db.execute('CREATE INDEX IF NOT EXISTS cves_sources_published ON cves(sources,published DESC,id DESC)')
+            db.execute('CREATE INDEX IF NOT EXISTS csaf_documents_tracking ON csaf_documents(tracking_id)')
+            db.execute('PRAGMA user_version = 0')
+        app.initialize()
+        index_names = {row['name'] for row in app.rows("SELECT name FROM sqlite_master WHERE type='index'")}
+        self.assertNotIn('cves_sources_published', index_names)
+        self.assertNotIn('csaf_documents_tracking', index_names)
+        self.assertIn('cves_csaf_published', index_names)
+
+        # Seed skewed data so the SQLite planner sees realistic selectivity.
+        with app.database() as db:
+            db.executemany(
+                "INSERT INTO cves(id,description,published,sources) VALUES (?,?,?,?)",
+                [(f'CVE-2025-{i:04d}', 'desc', f'2025-01-01T00:{i // 60:02d}:{i % 60:02d}Z', 'nvd') for i in range(400)]
+                + [('CVE-2026-9001', 'csaf desc', '2026-01-02T00:00:00Z', 'nvd,csaf')],
+            )
+            db.execute("INSERT INTO advisory_products(cve_id,vendor,product) VALUES ('CVE-2026-9001','acme','router')")
+            db.execute("INSERT INTO coverage(vendor) VALUES ('acme')")
+            db.executemany(
+                "INSERT INTO triage(cve_id,rule_ids,reason,evaluated_at) VALUES (?,?,?,?)",
+                [(f'CVE-2025-{i:04d}', '[1]', 'auto', '2026-01-03T00:00:00Z') for i in range(50)],
+            )
+            db.execute("INSERT INTO triage(cve_id,disposition,completed_at) VALUES ('CVE-2026-9001','resolved','2026-01-03T00:00:00Z')")
+            db.execute('ANALYZE')
+
+        def plan_for(**kwargs):
+            state = kwargs.get('state', 'inbox')
+            where, params = app._where(**kwargs)
+            join = app._triage_join(state)
+            sql = f'EXPLAIN QUERY PLAN SELECT c.id FROM cves c {join} WHERE {where} ORDER BY c.published DESC, c.id DESC LIMIT 50'
+            return ' | '.join(row['detail'] for row in app.rows(sql, params))
+
+        self.assertIn('advisory_products_vendor', plan_for(state='inbox', scope='covered'))
+        self.assertIn('triage_reviewed', plan_for(state='reviewed', scope='all'))
+        self.assertIn('cves_csaf_published', plan_for(state='inbox', scope='all', source='csaf'))
+
+    def test_rules_list_without_stats_skips_aggregate_counts(self):
+        self.sync(advisory('CVE-2026-0001'))
+        app.add_rule('exclude', 'acme', 'router\nswitch', reason='Not deployed')
+        light = app.rules_list(include_stats=False)
+        self.assertEqual(len(light), 1)
+        self.assertEqual(light[0]['patterns'], ['router', 'switch'])
+        self.assertNotIn('archived_count', light[0])
+        self.assertNotIn('product_count', light[0])
+        full = app.rules_list()
+        self.assertEqual(full[0]['archived_count'], 1)
+        self.assertEqual(full[0]['product_count'], 1)
+
+    def test_sync_all_refreshes_sqlite_optimizer_stats(self):
+        with patch.object(app, 'sync_advisories', return_value=0), patch.object(app, 'reconcile_csaf', return_value=0):
+            with app.database() as db:
+                db.executemany(
+                    "INSERT INTO cves(id,description,published,sources) VALUES (?,?,?,?)",
+                    [(f'CVE-2025-{i:04d}', 'desc', f'2025-01-01T00:00:{i % 60:02d}Z', 'nvd') for i in range(50)],
+                )
+            app.sync_all()
+        stat_tables = {row['tbl'] for row in app.rows('SELECT DISTINCT tbl FROM sqlite_stat1')}
+        self.assertIn('cves', stat_tables)
+
+    def test_v0_to_v1_migration_splits_raw_rebuilds_without_rowid_populates_triage_rules_and_compacts_reason(self):
+        legacy_db = Path(self.temp.name) / 'legacy_v0.sqlite3'
+        cve = advisory('CVE-2026-5001', matches=[
+            {'vulnerable': True, 'criteria': f'cpe:2.3:a:acme:router:1.0.{i}:*:*:*:*:*:*:*'}
+            for i in range(10)
+        ])
+        raw_blob = app._pack_raw(json.dumps(cve, separators=(',', ':'), sort_keys=True))
+        csaf_doc = {
+            'document': {'title': 'Acme Adv', 'tracking': {'id': 'ACME-1', 'status': 'final',
+                         'initial_release_date': '2026-01-01T00:00:00Z', 'current_release_date': '2026-01-02T00:00:00Z'},
+                         'publisher': {'name': 'Acme'}},
+            'vulnerabilities': [{'cve': 'CVE-2026-5001'}],
+        }
+        csaf_blob = app._pack_raw(json.dumps(csaf_doc, separators=(',', ':'), sort_keys=True))
+        conn = sqlite3.connect(legacy_db)
+        try:
+            conn.executescript('''
+                CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                INSERT INTO metadata VALUES ('cvss_v2_severity_v1', '1'), ('advisory_products_v1', '1'),
+                    ('products_text_v1', '1'), ('prune_empty_triage_v1', '1'), ('coverage_scoped_rules_v1', '1');
+                CREATE TABLE cves (id TEXT PRIMARY KEY, description TEXT NOT NULL, severity TEXT,
+                    published TEXT, modified TEXT, raw TEXT, products TEXT NOT NULL DEFAULT '',
+                    sources TEXT NOT NULL DEFAULT 'nvd');
+                CREATE TABLE coverage (vendor TEXT PRIMARY KEY COLLATE NOCASE);
+                CREATE TABLE rules (id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT '',
+                    kind TEXT NOT NULL CHECK(kind IN ('exclude','baseline','deployed')),
+                    vendor TEXT NOT NULL, product TEXT NOT NULL, branch TEXT,
+                    minimum_version TEXT, reason TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1);
+                CREATE TABLE advisory_products (cve_id TEXT NOT NULL REFERENCES cves(id),
+                    vendor TEXT NOT NULL COLLATE NOCASE, product TEXT NOT NULL COLLATE NOCASE,
+                    PRIMARY KEY(cve_id, vendor, product));
+                CREATE TABLE triage (cve_id TEXT PRIMARY KEY REFERENCES cves(id),
+                    notes TEXT NOT NULL DEFAULT '', completed_at TEXT, reviewed_modified TEXT,
+                    rule_ids TEXT, reason TEXT, evaluated_at TEXT, disposition TEXT);
+                CREATE TABLE csaf_providers (id INTEGER PRIMARY KEY, name TEXT NOT NULL,
+                    base_url TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL DEFAULT 1,
+                    poll_interval INTEGER NOT NULL DEFAULT 21600, last_sync_at TEXT,
+                    last_error TEXT, checkpoint TEXT);
+                CREATE TABLE csaf_documents (id INTEGER PRIMARY KEY, doc_key TEXT NOT NULL UNIQUE,
+                    tracking_id TEXT NOT NULL, provider_id INTEGER REFERENCES csaf_providers(id),
+                    cve_id TEXT REFERENCES cves(id), cve_ids TEXT NOT NULL DEFAULT '[]', raw BLOB,
+                    status TEXT, title TEXT, publisher TEXT, initial_release TEXT,
+                    current_release TEXT, severity TEXT, url TEXT, synced_at TEXT);
+                CREATE TABLE csaf_document_cves (doc_id INTEGER NOT NULL REFERENCES csaf_documents(id) ON DELETE CASCADE,
+                    cve_id TEXT NOT NULL REFERENCES cves(id) ON DELETE CASCADE, PRIMARY KEY(doc_id, cve_id));
+            ''')
+            conn.execute("INSERT INTO cves VALUES ('CVE-2026-5001','desc','HIGH','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',?,'acme/router','nvd,csaf')", (raw_blob,))
+            conn.execute("INSERT INTO advisory_products VALUES ('CVE-2026-5001','acme','router')")
+            conn.execute("INSERT INTO rules VALUES (7,'Old','exclude','acme','router',NULL,'2.0','Retired',1)")
+            verbose_reason = '; '.join(f'rule #7 versions below 2.0 not deployed for acme/router, affected version 1.0.{i}: Retired' for i in range(10))
+            conn.execute("INSERT INTO triage VALUES ('CVE-2026-5001','',NULL,NULL,'[7]',?,'2026-01-01T00:00:00Z',NULL)", (verbose_reason,))
+            conn.execute("INSERT INTO csaf_providers(id,name,base_url) VALUES (1,'Acme','https://acme.example/csaf/')")
+            conn.execute("INSERT INTO csaf_documents VALUES (1,'1:https://acme.example/csaf/a.json','ACME-1',1,'CVE-2026-5001','[\"CVE-2026-5001\"]',?,'final','Acme Adv','Acme','2026-01-01T00:00:00Z','2026-01-02T00:00:00Z','HIGH','https://acme.example/csaf/a.json','2026-01-02T00:00:00Z')", (csaf_blob,))
+            conn.execute("INSERT INTO csaf_document_cves VALUES (1,'CVE-2026-5001')")
+            conn.commit()
+        finally:
+            conn.close()
+
+        app.DB_PATH = legacy_db
+        app.initialize()
+        with app.database() as db:
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], app.SCHEMA_VERSION)
+            self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(), [])
+            self.assertNotIn('raw', {r['name'] for r in db.execute('PRAGMA table_info(cves)')})
+            self.assertNotIn('raw', {r['name'] for r in db.execute('PRAGMA table_info(csaf_documents)')})
+            ap_sql = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='advisory_products'").fetchone()[0]
+            self.assertIn('WITHOUT ROWID', ap_sql)
+            cdc_sql = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='csaf_document_cves'").fetchone()[0]
+            self.assertIn('WITHOUT ROWID', cdc_sql)
+            self.assertEqual(db.execute('SELECT kind FROM rules WHERE id=7').fetchone()['kind'], 'older')
+            self.assertEqual(db.execute('SELECT rule_id, cve_id FROM triage_rules').fetchall()[0][:], (7, 'CVE-2026-5001'))
+            compacted_reason = db.execute("SELECT reason FROM triage WHERE cve_id='CVE-2026-5001'").fetchone()['reason']
+            self.assertLess(len(compacted_reason), 200)
+            self.assertIn('(+7 more)', compacted_reason)
+        self.assertEqual(app.advisory_detail('CVE-2026-5001')['id'], 'CVE-2026-5001')
+        self.assertEqual(app.csaf_details('CVE-2026-5001')[0]['tracking_id'], 'ACME-1')
+        self.assertEqual(app.rules_list()[0]['archived_count'], 1)
+
+        # Future schema version must fail safely rather than downgrade.
+        with app.database() as db:
+            db.execute(f'PRAGMA user_version = {app.SCHEMA_VERSION + 1}')
+        with self.assertRaises(RuntimeError):
+            app.initialize()
+
+    def test_v1_check_constraints_and_triage_rules_sync_on_delete_and_disposition(self):
+        self.sync(advisory('CVE-2026-6001'))
+        rid = app.add_rule('older', 'acme', 'router', minimum_version='2.0', reason='Retired')
+        self.assertEqual(app.rules_list()[0]['kind'], 'older')
+        # Add an exact-version advisory that gets auto-archived by the older rule.
+        self.sync(advisory('CVE-2026-6002', matches=[{'vulnerable': True, 'criteria': 'cpe:2.3:o:acme:router:1.0:*:*:*:*:*:*:*'}]))
+        self.assertEqual(app.rows('SELECT COUNT(*) AS n FROM triage_rules WHERE rule_id=?', (rid,))[0]['n'], 1)
+        app.set_disposition('CVE-2026-6002', 'verified')
+        self.assertEqual(app.rows('SELECT COUNT(*) AS n FROM triage_rules WHERE rule_id=?', (rid,))[0]['n'], 0)
+        app.set_disposition('CVE-2026-6002', None)
+        self.assertEqual(app.rows('SELECT COUNT(*) AS n FROM triage_rules WHERE rule_id=?', (rid,))[0]['n'], 1)
+        app.delete_rule(rid)
+        self.assertEqual(app.rows('SELECT COUNT(*) AS n FROM triage_rules')[0]['n'], 0)
+        self.assertEqual(app.advisory_count(state='auto_archived'), 0)
+
+        with self.assertRaises(sqlite3.IntegrityError):
+            with app.database() as db:
+                db.execute("INSERT INTO cves(id,description,sources) VALUES ('CVE-BAD','x','bogus')")
+        with self.assertRaises(sqlite3.IntegrityError):
+            with app.database() as db:
+                db.execute("INSERT INTO triage(cve_id,disposition,completed_at) VALUES ('CVE-2026-6001','verified','2026-01-01T00:00:00Z')")
+        with self.assertRaises(sqlite3.IntegrityError):
+            with app.database() as db:
+                db.execute("INSERT INTO triage(cve_id,completed_at,rule_ids) VALUES ('CVE-2026-6001','2026-01-01T00:00:00Z','[1]')")
 
 
 class PresentationTest(unittest.TestCase):

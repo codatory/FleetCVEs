@@ -491,11 +491,13 @@ class CsafTest(unittest.TestCase):
         doc = csaf_document(tracking_id='RHSA-2026:7777', cve='CVE-2026-0001')
         raw = json.dumps(doc)
         with app.database() as db:
-            db.execute("INSERT INTO cves(id,description,raw,sources) VALUES ('RHSA-2026:7777','desc',?,'csaf')", (raw,))
+            db.execute("INSERT INTO cves(id,description,sources) VALUES ('RHSA-2026:7777','desc','csaf')")
+            db.execute("INSERT INTO advisory_raw(cve_id,raw) VALUES ('RHSA-2026:7777',?)", (raw,))
             cur = db.execute(
-                "INSERT INTO csaf_documents(doc_key,tracking_id,provider_id,cve_id,cve_ids,raw) VALUES ('1:RHSA-2026:7777','RHSA-2026:7777',?,'RHSA-2026:7777','[\"CVE-2026-0001\"]',?)",
-                (provider['id'], raw),
+                "INSERT INTO csaf_documents(doc_key,tracking_id,provider_id,cve_id,cve_ids) VALUES ('1:RHSA-2026:7777','RHSA-2026:7777',?,'RHSA-2026:7777','[\"CVE-2026-0001\"]')",
+                (provider['id'],),
             )
+            db.execute('INSERT INTO csaf_document_raw(doc_id,raw) VALUES (?,?)', (cur.lastrowid, raw))
             db.execute("INSERT INTO csaf_document_cves(doc_id,cve_id) VALUES (?,'RHSA-2026:7777')", (cur.lastrowid,))
         app.set_disposition('RHSA-2026:7777', 'verified')
         app.reconcile_csaf()
@@ -612,15 +614,18 @@ class CsafTest(unittest.TestCase):
         doc = csaf_document()
         with app.database() as db:
             db.execute('DROP TABLE csaf_document_cves')
+            db.execute('DROP TABLE csaf_document_raw')
             db.execute('DROP TABLE csaf_documents')
             db.execute('''CREATE TABLE csaf_documents (
                 tracking_id TEXT PRIMARY KEY, provider_id INTEGER REFERENCES csaf_providers(id),
                 cve_id TEXT REFERENCES cves(id), cve_ids TEXT NOT NULL DEFAULT '[]', raw TEXT,
                 status TEXT, title TEXT, publisher TEXT, initial_release TEXT, current_release TEXT,
                 severity TEXT, url TEXT, synced_at TEXT)''')
-            db.execute("INSERT INTO cves(id,description,raw,sources) VALUES ('RHSA-2026:0001','desc',?,'csaf')", (json.dumps(doc),))
+            db.execute("INSERT INTO cves(id,description,sources) VALUES ('RHSA-2026:0001','desc','csaf')")
+            db.execute("INSERT INTO advisory_raw(cve_id,raw) VALUES ('RHSA-2026:0001',?)", (json.dumps(doc),))
             db.execute("INSERT INTO csaf_documents(tracking_id,provider_id,cve_id,cve_ids,raw,url) VALUES ('RHSA-2026:0001',?,'RHSA-2026:0001','[\"CVE-2026-0001\"]',?,?)",
                        (provider['id'], json.dumps(doc), FEED + '2026/doc.json'))
+            db.execute('PRAGMA user_version = 0')
         app.initialize()
         self.assertEqual(len(app.csaf_details('RHSA-2026:0001')), 1)
 

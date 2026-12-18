@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import zlib
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -22,6 +23,7 @@ from urllib.parse import urlencode, urljoin, urlsplit
 from urllib.request import HTTPError, Request, urlopen
 
 import csaf
+import enrichment
 from rules import (
     _branch_contains,
     _csaf_affected_products,
@@ -30,20 +32,26 @@ from rules import (
     evaluate,
     evaluate_csaf,
     evaluate_csaf_documents,
+    evaluate_nvd_affected,
+    nvd_affected_products,
+    nvd_affected_raw_vendors,
     nvd_unmonitored_only,
     parse_deployed_versions,
     pattern_matches,
     product_matches_rule,
     product_patterns,
     uncovered_csaf_documents,
+    uncovered_nvd_affected,
     uncovered_products,
 )
 
 DB_PATH = Path(os.environ.get('FLEETCVES_DB', 'fleetcves.sqlite3'))
 NVD_BASE = os.environ.get('NVD_API_BASE', 'https://services.nvd.nist.gov/rest/json').rstrip('/')
+SCHEMA_VERSION = 2
 log = logging.getLogger(__name__)
 _request_lock = threading.Lock()
 _sync_lock = threading.Lock()
+_enrich_lock = threading.Lock()
 
 
 def now() -> str:
@@ -118,169 +126,437 @@ def _severity(cve: dict[str, Any]) -> str | None:
     return None
 
 
-def _migrate_csaf_documents_table(db: sqlite3.Connection) -> None:
-    """Ensure csaf_documents uses a surrogate id + unique doc_key and csaf_document_cves links by doc_id."""
-    exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='csaf_documents'").fetchone()
-    cols = {row['name'] for row in db.execute('PRAGMA table_info(csaf_documents)')} if exists else set()
-    if exists and 'doc_key' not in cols:
+def _table_exists(db: sqlite3.Connection, name: str) -> bool:
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
+def _table_columns(db: sqlite3.Connection, name: str) -> set[str]:
+    return {row['name'] for row in db.execute(f'PRAGMA table_info({name})')} if _table_exists(db, name) else set()
+
+
+def _create_v1_schema(db: sqlite3.Connection) -> None:
+    """Create the current (v1) schema from scratch on a fresh database."""
+    db.execute('CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+    db.execute('''CREATE TABLE IF NOT EXISTS cves (
+        id TEXT PRIMARY KEY, description TEXT NOT NULL, severity TEXT,
+        published TEXT, modified TEXT, products TEXT NOT NULL DEFAULT '',
+        sources TEXT NOT NULL DEFAULT 'nvd' CHECK(sources IN ('nvd', 'csaf', 'nvd,csaf')))''')
+    db.execute('''CREATE TABLE IF NOT EXISTS advisory_raw (
+        cve_id TEXT PRIMARY KEY REFERENCES cves(id) ON DELETE CASCADE,
+        raw BLOB NOT NULL)''')
+    db.execute('CREATE INDEX IF NOT EXISTS cves_published ON cves(published DESC, id DESC)')
+    db.execute("CREATE INDEX IF NOT EXISTS cves_csaf_published ON cves(published DESC, id DESC) WHERE sources IN ('csaf', 'nvd,csaf')")
+    db.execute('CREATE TABLE IF NOT EXISTS coverage (vendor TEXT PRIMARY KEY COLLATE NOCASE)')
+    db.execute('''CREATE TABLE IF NOT EXISTS rules (
+        id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT '',
+        kind TEXT NOT NULL CHECK(kind IN ('exclude', 'baseline', 'older', 'deployed')),
+        vendor TEXT NOT NULL COLLATE NOCASE, product TEXT NOT NULL, branch TEXT,
+        minimum_version TEXT, reason TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1)''')
+    db.execute('''CREATE TABLE IF NOT EXISTS advisory_products (
+        cve_id TEXT NOT NULL REFERENCES cves(id) ON DELETE CASCADE,
+        vendor TEXT NOT NULL COLLATE NOCASE,
+        product TEXT NOT NULL COLLATE NOCASE,
+        PRIMARY KEY(cve_id, vendor, product)) WITHOUT ROWID''')
+    db.execute('CREATE INDEX IF NOT EXISTS advisory_products_vendor ON advisory_products(vendor, product, cve_id)')
+    db.execute('''CREATE TABLE IF NOT EXISTS triage (
+        cve_id TEXT PRIMARY KEY REFERENCES cves(id) ON DELETE CASCADE,
+        notes TEXT NOT NULL DEFAULT '',
+        completed_at TEXT, reviewed_modified TEXT,
+        disposition TEXT CHECK(disposition IS NULL OR disposition IN ('verified', 'not_applicable', 'resolved')),
+        rule_ids TEXT, reason TEXT, evaluated_at TEXT,
+        CHECK(disposition IS NOT 'verified' OR (completed_at IS NULL AND rule_ids IS NULL)),
+        CHECK(disposition IS NULL OR disposition = 'verified' OR (completed_at IS NOT NULL AND rule_ids IS NULL)),
+        CHECK(completed_at IS NULL OR rule_ids IS NULL))''')
+    db.execute('CREATE INDEX IF NOT EXISTS triage_auto_archived ON triage(cve_id) WHERE completed_at IS NULL AND rule_ids IS NOT NULL')
+    db.execute('CREATE INDEX IF NOT EXISTS triage_reviewed ON triage(cve_id) WHERE completed_at IS NOT NULL')
+    db.execute("CREATE INDEX IF NOT EXISTS triage_verified ON triage(cve_id) WHERE disposition = 'verified'")
+    db.execute('''CREATE TABLE IF NOT EXISTS triage_rules (
+        rule_id INTEGER NOT NULL REFERENCES rules(id) ON DELETE CASCADE,
+        cve_id TEXT NOT NULL REFERENCES triage(cve_id) ON DELETE CASCADE,
+        PRIMARY KEY(rule_id, cve_id)) WITHOUT ROWID''')
+    db.execute('CREATE INDEX IF NOT EXISTS triage_rules_cve ON triage_rules(cve_id)')
+    db.execute('''CREATE TABLE IF NOT EXISTS csaf_providers (
+        id INTEGER PRIMARY KEY, name TEXT NOT NULL, base_url TEXT NOT NULL UNIQUE,
+        enabled INTEGER NOT NULL DEFAULT 1, poll_interval INTEGER NOT NULL DEFAULT 21600,
+        last_sync_at TEXT, last_error TEXT, checkpoint TEXT)''')
+    db.execute('''CREATE TABLE IF NOT EXISTS csaf_documents (
+        id INTEGER PRIMARY KEY, doc_key TEXT NOT NULL UNIQUE, tracking_id TEXT NOT NULL,
+        provider_id INTEGER REFERENCES csaf_providers(id) ON DELETE SET NULL,
+        cve_id TEXT REFERENCES cves(id) ON DELETE SET NULL,
+        cve_ids TEXT NOT NULL DEFAULT '[]', status TEXT, title TEXT, publisher TEXT,
+        initial_release TEXT, current_release TEXT, severity TEXT, url TEXT, synced_at TEXT)''')
+    db.execute('''CREATE TABLE IF NOT EXISTS csaf_document_raw (
+        doc_id INTEGER PRIMARY KEY REFERENCES csaf_documents(id) ON DELETE CASCADE,
+        raw BLOB NOT NULL)''')
+    db.execute('CREATE INDEX IF NOT EXISTS csaf_documents_cve ON csaf_documents(cve_id)')
+    db.execute('CREATE INDEX IF NOT EXISTS csaf_documents_provider ON csaf_documents(provider_id)')
+    db.execute('''CREATE TABLE IF NOT EXISTS csaf_document_cves (
+        doc_id INTEGER NOT NULL REFERENCES csaf_documents(id) ON DELETE CASCADE,
+        cve_id TEXT NOT NULL REFERENCES cves(id) ON DELETE CASCADE,
+        PRIMARY KEY(doc_id, cve_id)) WITHOUT ROWID''')
+    db.execute('CREATE INDEX IF NOT EXISTS csaf_document_cves_cve ON csaf_document_cves(cve_id)')
+
+
+def _migrate_v0_to_v1(db: sqlite3.Connection) -> None:
+    """Upgrade an existing v0 database in-place to the v1 schema (runs inside an explicit transaction with FK checks off)."""
+    log.info('Migrating database schema from v0 to v1')
+    db.execute('CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+    db.execute('CREATE TABLE IF NOT EXISTS coverage (vendor TEXT PRIMARY KEY COLLATE NOCASE)')
+    db.execute('''CREATE TABLE IF NOT EXISTS csaf_providers (
+        id INTEGER PRIMARY KEY, name TEXT NOT NULL, base_url TEXT NOT NULL UNIQUE,
+        enabled INTEGER NOT NULL DEFAULT 1, poll_interval INTEGER NOT NULL DEFAULT 21600,
+        last_sync_at TEXT, last_error TEXT, checkpoint TEXT)''')
+
+    # 1. Split cves.raw into advisory_raw and rebuild cves without raw + CHECK on sources.
+    cve_cols = _table_columns(db, 'cves')
+    db.execute('''CREATE TABLE IF NOT EXISTS advisory_raw (
+        cve_id TEXT PRIMARY KEY REFERENCES cves(id) ON DELETE CASCADE,
+        raw BLOB NOT NULL)''')
+    if 'raw' in cve_cols:
+        db.execute('INSERT OR REPLACE INTO advisory_raw(cve_id, raw) SELECT id, raw FROM cves WHERE raw IS NOT NULL')
+    products_expr = 'products' if 'products' in cve_cols else "''"
+    sources_expr = (
+        "CASE WHEN sources IN ('nvd', 'csaf', 'nvd,csaf') THEN sources ELSE 'nvd' END"
+        if 'sources' in cve_cols else "'nvd'"
+    )
+    db.execute('DROP TABLE IF EXISTS cves_v1')
+    db.execute('''CREATE TABLE cves_v1 (
+        id TEXT PRIMARY KEY, description TEXT NOT NULL, severity TEXT,
+        published TEXT, modified TEXT, products TEXT NOT NULL DEFAULT '',
+        sources TEXT NOT NULL DEFAULT 'nvd' CHECK(sources IN ('nvd', 'csaf', 'nvd,csaf')))''')
+    db.execute(
+        f'INSERT INTO cves_v1(id, description, severity, published, modified, products, sources) '
+        f"SELECT id, description, severity, published, modified, COALESCE({products_expr}, ''), {sources_expr} FROM cves"  # noqa: S608
+    )
+    db.execute('DROP TABLE cves')
+    db.execute('ALTER TABLE cves_v1 RENAME TO cves')
+    db.execute('DELETE FROM advisory_raw WHERE cve_id NOT IN (SELECT id FROM cves)')
+    db.execute('CREATE INDEX IF NOT EXISTS cves_published ON cves(published DESC, id DESC)')
+    db.execute('DROP INDEX IF EXISTS cves_sources_published')
+    db.execute("CREATE INDEX IF NOT EXISTS cves_csaf_published ON cves(published DESC, id DESC) WHERE sources IN ('csaf', 'nvd,csaf')")
+
+    # 2. Rebuild advisory_products as WITHOUT ROWID with ON DELETE CASCADE.
+    db.execute('DROP TABLE IF EXISTS advisory_products_v1')
+    db.execute('''CREATE TABLE advisory_products_v1 (
+        cve_id TEXT NOT NULL REFERENCES cves(id) ON DELETE CASCADE,
+        vendor TEXT NOT NULL COLLATE NOCASE,
+        product TEXT NOT NULL COLLATE NOCASE,
+        PRIMARY KEY(cve_id, vendor, product)) WITHOUT ROWID''')
+    if _table_exists(db, 'advisory_products'):
+        db.execute('''INSERT OR IGNORE INTO advisory_products_v1(cve_id, vendor, product)
+            SELECT ap.cve_id, ap.vendor, ap.product FROM advisory_products ap
+            WHERE EXISTS (SELECT 1 FROM cves c WHERE c.id = ap.cve_id)''')
+        db.execute('DROP TABLE advisory_products')
+    db.execute('ALTER TABLE advisory_products_v1 RENAME TO advisory_products')
+    db.execute('CREATE INDEX IF NOT EXISTS advisory_products_vendor ON advisory_products(vendor, product, cve_id)')
+
+    # 3. Rebuild rules with kind='older', vendor COLLATE NOCASE, and optional name.
+    rule_cols = _table_columns(db, 'rules')
+    db.execute('DROP TABLE IF EXISTS rules_v1')
+    db.execute('''CREATE TABLE rules_v1 (
+        id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT '',
+        kind TEXT NOT NULL CHECK(kind IN ('exclude', 'baseline', 'older', 'deployed')),
+        vendor TEXT NOT NULL COLLATE NOCASE, product TEXT NOT NULL, branch TEXT,
+        minimum_version TEXT, reason TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1)''')
+    if _table_exists(db, 'rules'):
+        name_expr = "COALESCE(name, '')" if 'name' in rule_cols else "''"
+        db.execute(
+            f'''INSERT INTO rules_v1(id, name, kind, vendor, product, branch, minimum_version, reason, enabled)
+                SELECT id, {name_expr},
+                    CASE WHEN kind = 'exclude' AND minimum_version IS NOT NULL AND minimum_version != '' THEN 'older' ELSE kind END,
+                    vendor, product, branch, minimum_version, reason, enabled
+                FROM rules ORDER BY id'''  # noqa: S608
+        )
+        db.execute('DROP TABLE rules')
+    db.execute('ALTER TABLE rules_v1 RENAME TO rules')
+
+    # 4. Rebuild triage with CHECK constraints + ON DELETE CASCADE, and build triage_rules.
+    triage_cols = _table_columns(db, 'triage')
+    db.execute('DROP TABLE IF EXISTS triage_rules')
+    db.execute('DROP TABLE IF EXISTS triage_v1')
+    db.execute('''CREATE TABLE triage_v1 (
+        cve_id TEXT PRIMARY KEY REFERENCES cves(id) ON DELETE CASCADE,
+        notes TEXT NOT NULL DEFAULT '',
+        completed_at TEXT, reviewed_modified TEXT,
+        disposition TEXT CHECK(disposition IS NULL OR disposition IN ('verified', 'not_applicable', 'resolved')),
+        rule_ids TEXT, reason TEXT, evaluated_at TEXT,
+        CHECK(disposition IS NOT 'verified' OR (completed_at IS NULL AND rule_ids IS NULL)),
+        CHECK(disposition IS NULL OR disposition = 'verified' OR (completed_at IS NOT NULL AND rule_ids IS NULL)),
+        CHECK(completed_at IS NULL OR rule_ids IS NULL))''')
+    if _table_exists(db, 'triage'):
+        disp_expr = 'disposition' if 'disposition' in triage_cols else 'NULL'
+        db.execute(
+            f'''INSERT INTO triage_v1(cve_id, notes, completed_at, reviewed_modified, disposition, rule_ids, reason, evaluated_at)
+                SELECT t.cve_id, COALESCE(t.notes, ''),
+                    CASE WHEN {disp_expr} = 'verified' THEN NULL ELSE t.completed_at END,
+                    t.reviewed_modified,
+                    CASE WHEN {disp_expr} IN ('verified', 'not_applicable', 'resolved') THEN {disp_expr} ELSE NULL END,
+                    CASE WHEN t.completed_at IS NOT NULL OR {disp_expr} = 'verified' THEN NULL ELSE t.rule_ids END,
+                    CASE WHEN t.completed_at IS NOT NULL OR {disp_expr} = 'verified' THEN NULL ELSE t.reason END,
+                    CASE WHEN t.completed_at IS NOT NULL OR {disp_expr} = 'verified' THEN NULL ELSE t.evaluated_at END
+                FROM triage t
+                WHERE EXISTS (SELECT 1 FROM cves c WHERE c.id = t.cve_id)'''  # noqa: S608
+        )
+        db.execute('DROP TABLE triage')
+    db.execute('ALTER TABLE triage_v1 RENAME TO triage')
+    db.execute('CREATE INDEX IF NOT EXISTS triage_auto_archived ON triage(cve_id) WHERE completed_at IS NULL AND rule_ids IS NOT NULL')
+    db.execute('CREATE INDEX IF NOT EXISTS triage_reviewed ON triage(cve_id) WHERE completed_at IS NOT NULL')
+    db.execute("CREATE INDEX IF NOT EXISTS triage_verified ON triage(cve_id) WHERE disposition = 'verified'")
+    db.execute('''CREATE TABLE triage_rules (
+        rule_id INTEGER NOT NULL REFERENCES rules(id) ON DELETE CASCADE,
+        cve_id TEXT NOT NULL REFERENCES triage(cve_id) ON DELETE CASCADE,
+        PRIMARY KEY(rule_id, cve_id)) WITHOUT ROWID''')
+    db.execute('CREATE INDEX IF NOT EXISTS triage_rules_cve ON triage_rules(cve_id)')
+    db.execute('''INSERT OR IGNORE INTO triage_rules(rule_id, cve_id)
+        SELECT CAST(j.value AS INTEGER), t.cve_id
+        FROM triage t, json_each(t.rule_ids) j
+        WHERE t.completed_at IS NULL AND t.rule_ids IS NOT NULL
+          AND EXISTS (SELECT 1 FROM rules r WHERE r.id = CAST(j.value AS INTEGER))''')
+
+    # 5. Split csaf_documents.raw into csaf_document_raw and rebuild csaf_documents & csaf_document_cves.
+    csaf_exists = _table_exists(db, 'csaf_documents')
+    csaf_cols = _table_columns(db, 'csaf_documents')
+    links_exists = _table_exists(db, 'csaf_document_cves')
+    link_cols = _table_columns(db, 'csaf_document_cves')
+    db.execute('''CREATE TABLE IF NOT EXISTS csaf_document_raw (
+        doc_id INTEGER PRIMARY KEY REFERENCES csaf_documents(id) ON DELETE CASCADE,
+        raw BLOB NOT NULL)''')
+    if csaf_exists and 'doc_key' not in csaf_cols:
         old_docs = [dict(row) for row in db.execute('SELECT * FROM csaf_documents')]
         old_links: list[tuple[str, str]] = []
-        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='csaf_document_cves'").fetchone():
-            link_cols = {row['name'] for row in db.execute('PRAGMA table_info(csaf_document_cves)')}
-            if 'tracking_id' in link_cols:
-                old_links = [(r['tracking_id'], r['cve_id']) for r in db.execute('SELECT tracking_id, cve_id FROM csaf_document_cves')]
+        if links_exists and 'tracking_id' in link_cols:
+            old_links = [(r['tracking_id'], r['cve_id']) for r in db.execute('SELECT tracking_id, cve_id FROM csaf_document_cves')]
         db.execute('DROP TABLE IF EXISTS csaf_document_cves')
+        db.execute('DROP TABLE IF EXISTS csaf_document_raw')
         db.execute('DROP TABLE IF EXISTS csaf_documents')
         db.execute('''CREATE TABLE csaf_documents (
             id INTEGER PRIMARY KEY, doc_key TEXT NOT NULL UNIQUE, tracking_id TEXT NOT NULL,
-            provider_id INTEGER REFERENCES csaf_providers(id), cve_id TEXT REFERENCES cves(id),
-            cve_ids TEXT NOT NULL DEFAULT '[]', raw BLOB, status TEXT, title TEXT, publisher TEXT,
+            provider_id INTEGER REFERENCES csaf_providers(id) ON DELETE SET NULL,
+            cve_id TEXT REFERENCES cves(id) ON DELETE SET NULL,
+            cve_ids TEXT NOT NULL DEFAULT '[]', status TEXT, title TEXT, publisher TEXT,
             initial_release TEXT, current_release TEXT, severity TEXT, url TEXT, synced_at TEXT)''')
+        db.execute('''CREATE TABLE csaf_document_raw (
+            doc_id INTEGER PRIMARY KEY REFERENCES csaf_documents(id) ON DELETE CASCADE,
+            raw BLOB NOT NULL)''')
         db.execute('''CREATE TABLE csaf_document_cves (
             doc_id INTEGER NOT NULL REFERENCES csaf_documents(id) ON DELETE CASCADE,
             cve_id TEXT NOT NULL REFERENCES cves(id) ON DELETE CASCADE,
-            PRIMARY KEY(doc_id, cve_id))''')
+            PRIMARY KEY(doc_id, cve_id)) WITHOUT ROWID''')
         tid_to_id: dict[str, int] = {}
         for doc in old_docs:
             url = doc.get('url') or ''
             pid = doc.get('provider_id')
             doc_key = f'{pid}:{url}' if url else f"{pid}:{doc['tracking_id']}"
-            cur = db.execute('''INSERT INTO csaf_documents(doc_key,tracking_id,provider_id,cve_id,cve_ids,raw,status,
+            owner_cve = doc.get('cve_id')
+            if owner_cve and not db.execute('SELECT 1 FROM cves WHERE id=?', (owner_cve,)).fetchone():
+                owner_cve = None
+            cur = db.execute('''INSERT INTO csaf_documents(doc_key,tracking_id,provider_id,cve_id,cve_ids,status,
                     title,publisher,initial_release,current_release,severity,url,synced_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
-                (doc_key, doc['tracking_id'], pid, doc.get('cve_id'), doc.get('cve_ids', '[]'), doc.get('raw'),
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                (doc_key, doc['tracking_id'], pid, owner_cve, doc.get('cve_ids', '[]'),
                  doc.get('status'), doc.get('title'), doc.get('publisher'), doc.get('initial_release'),
                  doc.get('current_release'), doc.get('severity'), doc.get('url'), doc.get('synced_at')))
             if cur.lastrowid is not None:
                 tid_to_id[doc['tracking_id']] = cur.lastrowid
+                if doc.get('raw') is not None:
+                    db.execute('INSERT INTO csaf_document_raw(doc_id, raw) VALUES (?, ?)', (cur.lastrowid, doc['raw']))
         for tid, cve_id in old_links:
-            if tid in tid_to_id:
+            if tid in tid_to_id and db.execute('SELECT 1 FROM cves WHERE id=?', (cve_id,)).fetchone():
                 db.execute('INSERT OR IGNORE INTO csaf_document_cves(doc_id, cve_id) VALUES (?, ?)', (tid_to_id[tid], cve_id))
         db.execute('''INSERT OR IGNORE INTO csaf_document_cves(doc_id, cve_id)
             SELECT id, cve_id FROM csaf_documents
             WHERE cve_id IS NOT NULL AND EXISTS (SELECT 1 FROM cves WHERE id = csaf_documents.cve_id)''')
     else:
-        db.execute('''CREATE TABLE IF NOT EXISTS csaf_documents (
+        if csaf_exists and 'raw' in csaf_cols:
+            db.execute('INSERT OR REPLACE INTO csaf_document_raw(doc_id, raw) SELECT id, raw FROM csaf_documents WHERE raw IS NOT NULL')
+        db.execute('DROP TABLE IF EXISTS csaf_documents_v1')
+        db.execute('''CREATE TABLE csaf_documents_v1 (
             id INTEGER PRIMARY KEY, doc_key TEXT NOT NULL UNIQUE, tracking_id TEXT NOT NULL,
-            provider_id INTEGER REFERENCES csaf_providers(id), cve_id TEXT REFERENCES cves(id),
-            cve_ids TEXT NOT NULL DEFAULT '[]', raw BLOB, status TEXT, title TEXT, publisher TEXT,
+            provider_id INTEGER REFERENCES csaf_providers(id) ON DELETE SET NULL,
+            cve_id TEXT REFERENCES cves(id) ON DELETE SET NULL,
+            cve_ids TEXT NOT NULL DEFAULT '[]', status TEXT, title TEXT, publisher TEXT,
             initial_release TEXT, current_release TEXT, severity TEXT, url TEXT, synced_at TEXT)''')
-        db.execute('''CREATE TABLE IF NOT EXISTS csaf_document_cves (
+        if csaf_exists:
+            db.execute('''INSERT INTO csaf_documents_v1(id, doc_key, tracking_id, provider_id, cve_id, cve_ids,
+                    status, title, publisher, initial_release, current_release, severity, url, synced_at)
+                SELECT d.id, d.doc_key, d.tracking_id,
+                    CASE WHEN EXISTS (SELECT 1 FROM csaf_providers p WHERE p.id = d.provider_id) THEN d.provider_id ELSE NULL END,
+                    CASE WHEN EXISTS (SELECT 1 FROM cves c WHERE c.id = d.cve_id) THEN d.cve_id ELSE NULL END,
+                    COALESCE(d.cve_ids, '[]'), d.status, d.title, d.publisher,
+                    d.initial_release, d.current_release, d.severity, d.url, d.synced_at
+                FROM csaf_documents d''')
+            db.execute('DROP TABLE csaf_documents')
+        db.execute('ALTER TABLE csaf_documents_v1 RENAME TO csaf_documents')
+        db.execute('DELETE FROM csaf_document_raw WHERE doc_id NOT IN (SELECT id FROM csaf_documents)')
+        db.execute('DROP TABLE IF EXISTS csaf_document_cves_v1')
+        db.execute('''CREATE TABLE csaf_document_cves_v1 (
             doc_id INTEGER NOT NULL REFERENCES csaf_documents(id) ON DELETE CASCADE,
             cve_id TEXT NOT NULL REFERENCES cves(id) ON DELETE CASCADE,
-            PRIMARY KEY(doc_id, cve_id))''')
+            PRIMARY KEY(doc_id, cve_id)) WITHOUT ROWID''')
+        if links_exists and 'doc_id' in link_cols:
+            db.execute('''INSERT OR IGNORE INTO csaf_document_cves_v1(doc_id, cve_id)
+                SELECT l.doc_id, l.cve_id FROM csaf_document_cves l
+                WHERE EXISTS (SELECT 1 FROM csaf_documents d WHERE d.id = l.doc_id)
+                  AND EXISTS (SELECT 1 FROM cves c WHERE c.id = l.cve_id)''')
+            db.execute('DROP TABLE csaf_document_cves')
+        elif links_exists:
+            db.execute('DROP TABLE csaf_document_cves')
+        db.execute('ALTER TABLE csaf_document_cves_v1 RENAME TO csaf_document_cves')
     db.execute('CREATE INDEX IF NOT EXISTS csaf_documents_cve ON csaf_documents(cve_id)')
     db.execute('CREATE INDEX IF NOT EXISTS csaf_documents_provider ON csaf_documents(provider_id)')
-    db.execute('CREATE INDEX IF NOT EXISTS csaf_documents_tracking ON csaf_documents(tracking_id)')
+    db.execute('DROP INDEX IF EXISTS csaf_documents_tracking')
     db.execute('CREATE INDEX IF NOT EXISTS csaf_document_cves_cve ON csaf_document_cves(cve_id)')
 
+    # 6. Run any pending legacy data backfills (no-ops when already recorded in metadata).
+    if not db.execute("SELECT 1 FROM metadata WHERE key='cvss_v2_severity_v1'").fetchone():
+        for record in db.execute('SELECT c.id, r.raw FROM cves c JOIN advisory_raw r ON r.cve_id = c.id WHERE c.severity IS NULL'):
+            parsed = _load_raw(record['raw'])
+            severity = _severity(parsed) if isinstance(parsed, dict) else None
+            if severity:
+                db.execute('UPDATE cves SET severity=? WHERE id=?', (severity, record['id']))
+        db.execute("INSERT OR REPLACE INTO metadata VALUES ('cvss_v2_severity_v1','1')")
+    if not db.execute("SELECT 1 FROM metadata WHERE key='advisory_products_v1'").fetchone():
+        for record in db.execute('SELECT c.id, r.raw FROM cves c JOIN advisory_raw r ON r.cve_id = c.id'):
+            parsed = _load_raw(record['raw'])
+            if not isinstance(parsed, dict):
+                continue
+            matches = _cpe_matches(parsed)
+            db.executemany('INSERT OR IGNORE INTO advisory_products(cve_id,vendor,product) VALUES (?,?,?)',
+                           ((record['id'], v, p) for v, p in matches))
+            db.execute('UPDATE cves SET products=? WHERE id=?',
+                       (', '.join(f'{v}/{p}' for v, p in matches), record['id']))
+        db.execute("INSERT OR REPLACE INTO metadata VALUES ('advisory_products_v1','1')")
+    if not db.execute("SELECT 1 FROM metadata WHERE key='products_text_v1'").fetchone():
+        for (ident,) in db.execute("SELECT id FROM cves WHERE products='' AND EXISTS (SELECT 1 FROM advisory_products ap WHERE ap.cve_id=cves.id)"):
+            pairs = db.execute('SELECT vendor,product FROM advisory_products WHERE cve_id=? ORDER BY vendor,product', (ident,)).fetchall()
+            db.execute('UPDATE cves SET products=? WHERE id=?',
+                       (', '.join(f'{row[0]}/{row[1]}' for row in pairs), ident))
+        db.execute("INSERT OR REPLACE INTO metadata VALUES ('products_text_v1','1')")
+    if not db.execute("SELECT 1 FROM metadata WHERE key='prune_empty_triage_v1'").fetchone():
+        db.execute("DELETE FROM triage WHERE notes='' AND completed_at IS NULL AND disposition IS NULL AND rule_ids IS NULL")
+        db.execute("INSERT OR REPLACE INTO metadata VALUES ('prune_empty_triage_v1','1')")
+    if _table_exists(db, 'findings'):
+        db.execute('''INSERT OR IGNORE INTO triage(cve_id,notes)
+            SELECT f.cve_id, group_concat(f.cpe_name || ': ' || f.status, '; ')
+            FROM findings f
+            WHERE f.status IS NOT NULL AND EXISTS (SELECT 1 FROM cves c WHERE c.id = f.cve_id)
+            GROUP BY f.cve_id''')
+    if not db.execute("SELECT 1 FROM metadata WHERE key='coverage_scoped_rules_v1'").fetchone():
+        monitored = _monitored(db)
+        active = _enabled(db)
+        if monitored and active:
+            _reevaluate_ruled_advisories(db, active, monitored)
+        db.execute("INSERT OR REPLACE INTO metadata VALUES ('coverage_scoped_rules_v1','1')")
 
-def _migrate_rules_table(db: sqlite3.Connection) -> None:
-    """Ensure rules table supports optional name and kind='deployed'."""
-    row = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='rules'").fetchone()
-    if row is None:
-        db.execute('''CREATE TABLE rules (
-            id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT '',
-            kind TEXT NOT NULL CHECK(kind IN ('exclude','baseline','deployed')),
-            vendor TEXT NOT NULL, product TEXT NOT NULL, branch TEXT,
-            minimum_version TEXT, reason TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1)''')
-        return
-    cols = {col['name'] for col in db.execute('PRAGMA table_info(rules)')}
-    if 'name' in cols and "'deployed'" in (row['sql'] or ''):
-        return
-    existing = [dict(r) for r in db.execute('SELECT * FROM rules ORDER BY id')]
-    db.execute('DROP TABLE rules')
-    db.execute('''CREATE TABLE rules (
-        id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT '',
-        kind TEXT NOT NULL CHECK(kind IN ('exclude','baseline','deployed')),
-        vendor TEXT NOT NULL, product TEXT NOT NULL, branch TEXT,
-        minimum_version TEXT, reason TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1)''')
-    for r in existing:
-        db.execute(
-            'INSERT INTO rules(id,name,kind,vendor,product,branch,minimum_version,reason,enabled) VALUES (?,?,?,?,?,?,?,?,?)',
-            (r['id'], r.get('name', ''), r['kind'], r['vendor'], r['product'], r['branch'],
-             r['minimum_version'], r['reason'], r['enabled']),
-        )
+    # 7. Compact verbose legacy triage.reason strings without changing auto-archived membership.
+    verbose = db.execute('''SELECT t.cve_id, t.rule_ids, r.raw FROM triage t
+        JOIN advisory_raw r ON r.cve_id = t.cve_id
+        WHERE t.completed_at IS NULL AND t.rule_ids IS NOT NULL AND length(t.reason) > 500''').fetchall()
+    if verbose:
+        active = _enabled(db)
+        monitored = _monitored(db)
+        for row in verbose:
+            result = _evaluate(db, row['cve_id'], row['raw'], active, monitored)
+            if result and json.dumps(result[0]) == row['rule_ids']:
+                db.execute('UPDATE triage SET reason=? WHERE cve_id=?', (result[1], row['cve_id']))
+
+
+def _seed_bundled_aliases(db: sqlite3.Connection) -> None:
+    """Insert curated starter vendor aliases without overwriting user or rejected rows."""
+    stamp = now()
+    db.executemany(
+        '''INSERT OR IGNORE INTO vendor_aliases
+           (alias, canonical_vendor, origin, status, confidence, evidence_count, reason, updated_at)
+           VALUES (?, ?, 'bundled', 'approved', 1.0, 0, 'Bundled CNA vendor alias', ?)''',
+        ((alias, canonical, stamp) for alias, canonical in enrichment.BUNDLED_VENDOR_ALIASES.items()),
+    )
+
+
+def _migrate_v1_to_v2(db: sqlite3.Connection) -> None:
+    """Upgrade a v1 database to v2: product provenance, vendor/product aliases, and CNA vendor index."""
+    log.info('Migrating database schema from v1 to v2')
+    if 'source' not in _table_columns(db, 'advisory_products'):
+        db.execute("ALTER TABLE advisory_products ADD COLUMN source TEXT NOT NULL DEFAULT 'nvd_cpe'")
+    db.execute('''CREATE TABLE IF NOT EXISTS vendor_aliases (
+        alias TEXT PRIMARY KEY COLLATE NOCASE,
+        canonical_vendor TEXT NOT NULL COLLATE NOCASE,
+        origin TEXT NOT NULL CHECK(origin IN ('user', 'bundled', 'learned', 'fuzzy')),
+        status TEXT NOT NULL DEFAULT 'approved' CHECK(status IN ('approved', 'suggested', 'rejected')),
+        confidence REAL NOT NULL DEFAULT 1.0,
+        evidence_count INTEGER NOT NULL DEFAULT 0,
+        reason TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL)''')
+    db.execute('CREATE INDEX IF NOT EXISTS vendor_aliases_canonical ON vendor_aliases(canonical_vendor, status)')
+    db.execute('''CREATE TABLE IF NOT EXISTS product_aliases (
+        vendor TEXT NOT NULL COLLATE NOCASE,
+        alias_product TEXT NOT NULL COLLATE NOCASE,
+        canonical_product TEXT NOT NULL COLLATE NOCASE,
+        origin TEXT NOT NULL CHECK(origin IN ('user', 'bundled', 'learned', 'fuzzy')),
+        status TEXT NOT NULL DEFAULT 'approved' CHECK(status IN ('approved', 'suggested', 'rejected')),
+        confidence REAL NOT NULL DEFAULT 1.0,
+        evidence_count INTEGER NOT NULL DEFAULT 0,
+        reason TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY(vendor, alias_product)) WITHOUT ROWID''')
+    db.execute('CREATE INDEX IF NOT EXISTS product_aliases_canonical ON product_aliases(vendor, canonical_product, status)')
+    db.execute('''CREATE TABLE IF NOT EXISTS advisory_cna_vendors (
+        raw_vendor TEXT NOT NULL COLLATE NOCASE,
+        cve_id TEXT NOT NULL REFERENCES cves(id) ON DELETE CASCADE,
+        source_domain TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY(raw_vendor, cve_id)) WITHOUT ROWID''')
+    db.execute('CREATE INDEX IF NOT EXISTS advisory_cna_vendors_cve ON advisory_cna_vendors(cve_id)')
+    _seed_bundled_aliases(db)
 
 
 def initialize() -> None:
-    with database() as db:
-        db.execute('PRAGMA journal_mode = WAL')
-        db.execute('PRAGMA synchronous = NORMAL')
-        db.execute('CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
-        db.execute('''CREATE TABLE IF NOT EXISTS cves (
-            id TEXT PRIMARY KEY, description TEXT NOT NULL, severity TEXT,
-            published TEXT, modified TEXT, raw BLOB, products TEXT NOT NULL DEFAULT '')''')
-        columns = {row['name'] for row in db.execute('PRAGMA table_info(cves)')}
-        if 'raw' not in columns:
-            db.execute('ALTER TABLE cves ADD COLUMN raw BLOB')
-        if 'products' not in columns:
-            db.execute("ALTER TABLE cves ADD COLUMN products TEXT NOT NULL DEFAULT ''")
-        if 'sources' not in columns:
-            db.execute("ALTER TABLE cves ADD COLUMN sources TEXT NOT NULL DEFAULT 'nvd'")
-        db.execute('CREATE TABLE IF NOT EXISTS coverage (vendor TEXT PRIMARY KEY COLLATE NOCASE)')
-        _migrate_rules_table(db)
-        db.execute('''CREATE TABLE IF NOT EXISTS advisory_products (
-            cve_id TEXT NOT NULL REFERENCES cves(id), vendor TEXT NOT NULL COLLATE NOCASE,
-            product TEXT NOT NULL COLLATE NOCASE, PRIMARY KEY(cve_id,vendor,product)) WITHOUT ROWID''')
-        db.execute('CREATE INDEX IF NOT EXISTS advisory_products_vendor ON advisory_products(vendor,product,cve_id)')
-        db.execute('CREATE INDEX IF NOT EXISTS cves_published ON cves(published DESC,id DESC)')
-        db.execute('CREATE INDEX IF NOT EXISTS cves_sources_published ON cves(sources,published DESC,id DESC)')
-        if not db.execute("SELECT 1 FROM metadata WHERE key='cvss_v2_severity_v1'").fetchone():
-            for record in db.execute('SELECT id,raw FROM cves WHERE severity IS NULL AND raw IS NOT NULL'):
-                parsed = _load_raw(record['raw'])
-                severity = _severity(parsed) if isinstance(parsed, dict) else None
-                if severity:
-                    db.execute('UPDATE cves SET severity=? WHERE id=?', (severity, record['id']))
-            db.execute("INSERT INTO metadata VALUES ('cvss_v2_severity_v1','1')")
-        if not db.execute("SELECT 1 FROM metadata WHERE key='advisory_products_v1'").fetchone():
-            for record in db.execute('SELECT id,raw FROM cves WHERE raw IS NOT NULL'):
-                parsed = _load_raw(record['raw'])
-                if not isinstance(parsed, dict):
-                    continue
-                matches = _matches(parsed)
-                db.executemany('INSERT OR IGNORE INTO advisory_products VALUES (?,?,?)',
-                               ((record['id'], v, p) for v, p in matches))
-                db.execute('UPDATE cves SET products=? WHERE id=?',
-                           (', '.join(f'{v}/{p}' for v, p in matches), record['id']))
-            db.execute("INSERT INTO metadata VALUES ('advisory_products_v1','1')")
-        if not db.execute("SELECT 1 FROM metadata WHERE key='products_text_v1'").fetchone():
-            # Databases migrated before the products text column existed hold the pairs
-            # only in advisory_products; rebuild the display column from them once.
-            for (ident,) in db.execute("SELECT id FROM cves WHERE products='' AND EXISTS (SELECT 1 FROM advisory_products ap WHERE ap.cve_id=cves.id)"):
-                pairs = db.execute('SELECT vendor,product FROM advisory_products WHERE cve_id=? ORDER BY vendor,product', (ident,)).fetchall()
-                db.execute('UPDATE cves SET products=? WHERE id=?',
-                           (', '.join(f'{row[0]}/{row[1]}' for row in pairs), ident))
-            db.execute("INSERT INTO metadata VALUES ('products_text_v1','1')")
-        db.execute('''CREATE TABLE IF NOT EXISTS triage (
-            cve_id TEXT PRIMARY KEY REFERENCES cves(id), notes TEXT NOT NULL DEFAULT '',
-            completed_at TEXT, reviewed_modified TEXT, disposition TEXT, rule_ids TEXT,
-            reason TEXT, evaluated_at TEXT)''')
-        if 'disposition' not in {row['name'] for row in db.execute('PRAGMA table_info(triage)')}:
-            db.execute('ALTER TABLE triage ADD COLUMN disposition TEXT')
-        db.execute('CREATE INDEX IF NOT EXISTS triage_auto_archived ON triage(cve_id) WHERE completed_at IS NULL AND rule_ids IS NOT NULL')
-        db.execute('CREATE INDEX IF NOT EXISTS triage_reviewed ON triage(cve_id) WHERE completed_at IS NOT NULL')
-        db.execute("CREATE INDEX IF NOT EXISTS triage_verified ON triage(cve_id) WHERE disposition = 'verified'")
-        if not db.execute("SELECT 1 FROM metadata WHERE key='prune_empty_triage_v1'").fetchone():
-            db.execute("DELETE FROM triage WHERE notes='' AND completed_at IS NULL AND disposition IS NULL AND rule_ids IS NULL")
-            db.execute("INSERT INTO metadata VALUES ('prune_empty_triage_v1','1')")
-        db.execute('''CREATE TABLE IF NOT EXISTS csaf_providers (
-            id INTEGER PRIMARY KEY, name TEXT NOT NULL, base_url TEXT NOT NULL UNIQUE,
-            enabled INTEGER NOT NULL DEFAULT 1, poll_interval INTEGER NOT NULL DEFAULT 21600,
-            last_sync_at TEXT, last_error TEXT, checkpoint TEXT)''')
-        _migrate_csaf_documents_table(db)
-        # Older databases placed user statuses on CPE/CVE edges. Copy them once onto
-        # the durable advisory, without deleting the original tables or asserting a patch.
-        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='findings'").fetchone():
-            db.execute('''INSERT OR IGNORE INTO triage(cve_id,notes)
-                SELECT cve_id, group_concat(cpe_name || ': ' || status, '; ')
-                FROM findings WHERE status IS NOT NULL GROUP BY cve_id''')
-        if not db.execute("SELECT 1 FROM metadata WHERE key='coverage_scoped_rules_v1'").fetchone():
-            monitored = _monitored(db)
-            active = _enabled(db)
-            if monitored and active:
-                _reevaluate_ruled_advisories(db, active, monitored)
-            db.execute("INSERT INTO metadata VALUES ('coverage_scoped_rules_v1','1')")
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, timeout=30, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute('PRAGMA busy_timeout = 30000')
+        conn.execute('PRAGMA journal_mode = WAL')
+        conn.execute('PRAGMA synchronous = NORMAL')
+        version = conn.execute('PRAGMA user_version').fetchone()[0]
+        if version > SCHEMA_VERSION:
+            raise RuntimeError(f'Database schema version {version} is newer than supported version {SCHEMA_VERSION}')
+        if version < SCHEMA_VERSION:
+            conn.execute('PRAGMA foreign_keys = OFF')
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                version = conn.execute('PRAGMA user_version').fetchone()[0]
+                fresh_db = False
+                if version == 0:
+                    if not _table_exists(conn, 'cves'):
+                        fresh_db = True
+                        _create_v1_schema(conn)
+                        conn.executemany(
+                            'INSERT OR IGNORE INTO metadata(key, value) VALUES (?, ?)',
+                            [(k, '1') for k in (
+                                'cvss_v2_severity_v1', 'advisory_products_v1', 'products_text_v1',
+                                'prune_empty_triage_v1', 'coverage_scoped_rules_v1',
+                            )],
+                        )
+                    else:
+                        _migrate_v0_to_v1(conn)
+                    version = 1
+                if version == 1:
+                    _migrate_v1_to_v2(conn)
+                    if fresh_db:
+                        conn.execute("INSERT OR IGNORE INTO metadata(key, value) VALUES ('enrich_backfill_v2_done', '1')")
+                    version = 2
+                violations = conn.execute('PRAGMA foreign_key_check').fetchall()
+                if violations:
+                    raise RuntimeError(f'Foreign key check failed during schema migration: {dict(violations[0])}')
+                conn.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
+                conn.execute('COMMIT')
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute('ROLLBACK')
+                raise
+            conn.execute('PRAGMA foreign_keys = ON')
+            conn.execute('PRAGMA optimize=0x10002')
+    finally:
+        conn.close()
     _restrict_file(DB_PATH)
     _restrict_file(Path(f'{DB_PATH}-wal'))
     _restrict_file(Path(f'{DB_PATH}-shm'))
@@ -350,13 +626,89 @@ def request(endpoint, params):
         time.sleep(wait)
 
 
-def _matches(cve):
-    """Index vulnerable CPE vendor/product pairs with the same matcher the rule engine uses."""
+_SOURCE_PRIORITY = {'nvd_cpe': 4, 'csaf': 3, 'nvd_affected_cpe': 2, 'nvd_affected': 1}
+
+
+def _cpe_matches(cve: dict[str, Any]) -> list[tuple[str, str]]:
+    """Index vulnerable CPE vendor/product pairs from NVD configurations."""
     matches = _vulnerable_matches(cve)
     if matches is None:
         return []
     return sorted({(parts[3], parts[4]) for _, parts in matches
                    if parts[3] not in ('*', '-') and parts[4] not in ('*', '-')})
+
+
+def _matches_with_source(
+    cve: dict[str, Any],
+    vendor_aliases: dict[str, str] | None = None,
+    product_aliases: dict[tuple[str, str], str] | None = None,
+) -> list[tuple[str, str, str]]:
+    """Index vulnerable (vendor, product, source) triples from NVD configurations or CNA affectedData."""
+    cpe_pairs = _cpe_matches(cve)
+    if cpe_pairs:
+        return [(v, p, 'nvd_cpe') for v, p in cpe_pairs]
+    return nvd_affected_products(cve, vendor_aliases, product_aliases)
+
+
+def _matches(
+    cve: dict[str, Any],
+    vendor_aliases: dict[str, str] | None = None,
+    product_aliases: dict[tuple[str, str], str] | None = None,
+) -> list[tuple[str, str]]:
+    """Index vulnerable (vendor, product) pairs from NVD configurations or CNA affectedData."""
+    return [(v, p) for v, p, _ in _matches_with_source(cve, vendor_aliases, product_aliases)]
+
+
+def _approved_vendor_aliases(db: sqlite3.Connection) -> dict[str, str]:
+    return {
+        row['alias'].casefold(): row['canonical_vendor'].casefold()
+        for row in db.execute("SELECT alias, canonical_vendor FROM vendor_aliases WHERE status='approved'")
+    }
+
+
+def _approved_product_aliases(db: sqlite3.Connection) -> dict[tuple[str, str], str]:
+    return {
+        (row['vendor'].casefold(), row['alias_product'].casefold()): row['canonical_product'].casefold()
+        for row in db.execute("SELECT vendor, alias_product, canonical_product FROM product_aliases WHERE status='approved'")
+    }
+
+
+def _insert_advisory_products(
+    db: sqlite3.Connection,
+    ident: str,
+    entries: list[tuple[str, str, str]],
+) -> None:
+    """Insert (vendor, product, source) rows keeping the highest-priority source on conflict."""
+    if not entries:
+        return
+    db.executemany(
+        '''INSERT INTO advisory_products(cve_id, vendor, product, source) VALUES (?, ?, ?, ?)
+           ON CONFLICT(cve_id, vendor, product) DO UPDATE SET
+               source = CASE
+                   WHEN excluded.source = 'nvd_cpe' THEN 'nvd_cpe'
+                   WHEN advisory_products.source = 'nvd_cpe' THEN 'nvd_cpe'
+                   WHEN excluded.source = 'csaf' THEN 'csaf'
+                   WHEN advisory_products.source = 'csaf' THEN 'csaf'
+                   WHEN excluded.source = 'nvd_affected_cpe' THEN 'nvd_affected_cpe'
+                   ELSE advisory_products.source
+               END''',
+        ((ident, v, p, src) for v, p, src in entries),
+    )
+
+
+def _update_cna_vendors(db: sqlite3.Connection, ident: str, cve: dict[str, Any], has_nvd_cpe: bool) -> None:
+    """Maintain the inverted raw CNA vendor index for NVD records lacking NVD CPE configurations."""
+    db.execute('DELETE FROM advisory_cna_vendors WHERE cve_id=?', (ident,))
+    if has_nvd_cpe:
+        return
+    raw_vendors = nvd_affected_raw_vendors(cve)
+    if not raw_vendors:
+        return
+    src_dom = enrichment.source_domain(cve)
+    db.executemany(
+        'INSERT OR IGNORE INTO advisory_cna_vendors(raw_vendor, cve_id, source_domain) VALUES (?, ?, ?)',
+        ((rv, ident, src_dom) for rv in raw_vendors),
+    )
 
 
 def _enabled(db: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -371,9 +723,10 @@ def _linked_csaf_documents(db: sqlite3.Connection, ident: str) -> list[dict[str,
     """Return parsed non-superseded CSAF documents linked to an advisory."""
     documents: list[dict[str, Any]] = []
     for (doc_raw,) in db.execute(
-            '''SELECT d.raw FROM csaf_documents d
+            '''SELECT r.raw FROM csaf_documents d
                JOIN csaf_document_cves l ON l.doc_id = d.id
-               WHERE l.cve_id=? AND d.raw IS NOT NULL AND (d.status IS NULL OR d.status != 'superseded')''',
+               JOIN csaf_document_raw r ON r.doc_id = d.id
+               WHERE l.cve_id=? AND (d.status IS NULL OR d.status != 'superseded')''',
             (ident,)):
         parsed = _load_raw(doc_raw)
         if isinstance(parsed, dict):
@@ -387,13 +740,19 @@ def _evaluate(
     raw: bytes | str | None,
     rules: list[dict[str, Any]],
     monitored: set[str] | None = None,
+    vendor_aliases: dict[str, str] | None = None,
+    product_aliases: dict[tuple[str, str], str] | None = None,
 ) -> tuple[list[int], str] | None:
     """Dispatch automatic filing on the stored record's shape.
 
-    CSAF records use the CSAF engine. NVD configurations remain authoritative when NVD
-    mentions any monitored vendor (or has malformed/negated configs). When NVD has no
-    configurations — or only mentions unmonitored vendors — fall back to non-superseded
-    linked CSAF documents so monitored CSAF products can still auto-file.
+    Precedence:
+      1. CSAF-only records use the CSAF engine.
+      2. NVD configurations remain authoritative whenever NVD mentions any monitored vendor
+         (or has malformed/negated configs).
+      3. Linked non-superseded CSAF documents evaluate when NVD has no configurations or
+         mentions only unmonitored vendors.
+      4. NVD CVE 5.0 CNA `affected` data evaluates conservatively when NVD has no
+         configurations and no linked CSAF document claims affected products.
     """
     monitored_set = _monitored(db) if monitored is None else monitored
     document = _load_raw(raw)
@@ -402,12 +761,24 @@ def _evaluate(
     if not isinstance(document, dict):
         return None
     result = evaluate(document, rules, monitored_set)
-    if result is None:
-        unmonitored_nvd = nvd_unmonitored_only(document, monitored_set)
-        if not document.get('configurations') or unmonitored_nvd is not None:
-            documents = _linked_csaf_documents(db, ident)
-            return evaluate_csaf_documents(documents, rules, monitored_set, extra_unmonitored=unmonitored_nvd)
-    return result
+    if result is not None:
+        return result
+    unmonitored_nvd = nvd_unmonitored_only(document, monitored_set)
+    has_configs = bool(document.get('configurations'))
+    if not has_configs or unmonitored_nvd is not None:
+        documents = _linked_csaf_documents(db, ident)
+        if documents:
+            csaf_result = evaluate_csaf_documents(documents, rules, monitored_set, extra_unmonitored=unmonitored_nvd)
+            if csaf_result is not None:
+                return csaf_result
+            if any(_csaf_affected_products(doc) for doc in documents):
+                # Linked CSAF declared affected products and left at least one uncovered; stay in Inbox.
+                return None
+    if not has_configs and document.get('affected'):
+        v_aliases = _approved_vendor_aliases(db) if vendor_aliases is None else vendor_aliases
+        p_aliases = _approved_product_aliases(db) if product_aliases is None else product_aliases
+        return evaluate_nvd_affected(document, rules, monitored_set, v_aliases, p_aliases)
+    return None
 
 
 def _decision(
@@ -416,21 +787,29 @@ def _decision(
     raw: bytes | str | None,
     rules: list[dict[str, Any]],
     monitored: set[str] | None = None,
+    vendor_aliases: dict[str, str] | None = None,
+    product_aliases: dict[tuple[str, str], str] | None = None,
 ) -> None:
     """Update automatic filing for an advisory while keeping triage sparse (no empty inbox rows)."""
     record = db.execute('SELECT notes,completed_at,disposition,rule_ids FROM triage WHERE cve_id=?', (ident,)).fetchone()
     if record and (record['completed_at'] or record['disposition'] == 'verified'):
         return
-    result = _evaluate(db, ident, raw, rules, monitored)
+    result = _evaluate(db, ident, raw, rules, monitored, vendor_aliases, product_aliases)
     ids, reason = result if result else (None, None)
     if ids:
         db.execute('''INSERT INTO triage(cve_id,rule_ids,reason,evaluated_at) VALUES (?,?,?,?)
             ON CONFLICT(cve_id) DO UPDATE SET rule_ids=excluded.rule_ids,
             reason=excluded.reason,evaluated_at=excluded.evaluated_at''',
             (ident, json.dumps(ids), reason, now()))
+        db.execute('DELETE FROM triage_rules WHERE cve_id=?', (ident,))
+        db.executemany(
+            'INSERT OR IGNORE INTO triage_rules(rule_id, cve_id) VALUES (?, ?)',
+            ((rule_id, ident) for rule_id in ids),
+        )
     elif record is not None:
         if record['notes']:
             db.execute('UPDATE triage SET rule_ids=NULL,reason=NULL,evaluated_at=NULL WHERE cve_id=?', (ident,))
+            db.execute('DELETE FROM triage_rules WHERE cve_id=?', (ident,))
         else:
             db.execute('DELETE FROM triage WHERE cve_id=?', (ident,))
 
@@ -465,6 +844,8 @@ def sync_advisories(on_progress=None):
                 with database() as db:
                     active = _enabled(db)
                     monitored = _monitored(db)
+                    v_aliases = _approved_vendor_aliases(db)
+                    p_aliases = _approved_product_aliases(db)
                     for item in items:
                         cve = item.get('cve') if isinstance(item, dict) else None
                         if not isinstance(cve, dict):
@@ -481,22 +862,26 @@ def sync_advisories(on_progress=None):
                              if isinstance(d, dict) and d.get('lang') == 'en' and isinstance(d.get('value'), str)),
                             '',
                         )
-                        old = db.execute('SELECT raw FROM cves WHERE id=?', (ident,)).fetchone()
+                        old = db.execute('SELECT raw FROM advisory_raw WHERE cve_id=?', (ident,)).fetchone()
                         if old and _unpack_raw(old['raw']) == raw:
                             continue
-                        matches = _matches(cve)
-                        db.execute('''INSERT INTO cves(id,description,severity,published,modified,raw,products)
-                            VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+                        matches = _matches_with_source(cve, v_aliases, p_aliases)
+                        has_nvd_cpe = any(src == 'nvd_cpe' for _, _, src in matches)
+                        db.execute('''INSERT INTO cves(id,description,severity,published,modified,products)
+                            VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
                             description=excluded.description,severity=excluded.severity,
                             published=excluded.published,modified=excluded.modified,
-                            raw=excluded.raw,products=excluded.products,
+                            products=excluded.products,
                             sources=CASE WHEN cves.sources='csaf' THEN 'nvd,csaf' ELSE cves.sources END''',
-                            (ident, description, severity, cve.get('published'), cve.get('lastModified'), _pack_raw(raw),
-                             ', '.join(f'{v}/{p}' for v, p in matches)))
+                            (ident, description, severity, cve.get('published'), cve.get('lastModified'),
+                             ', '.join(f'{v}/{p}' for v, p, _ in matches)))
+                        db.execute('''INSERT INTO advisory_raw(cve_id,raw) VALUES (?,?)
+                            ON CONFLICT(cve_id) DO UPDATE SET raw=excluded.raw''', (ident, _pack_raw(raw)))
                         db.execute('DELETE FROM advisory_products WHERE cve_id=?', (ident,))
-                        db.executemany('INSERT OR IGNORE INTO advisory_products VALUES (?,?,?)', ((ident, v, p) for v, p in matches))
+                        _insert_advisory_products(db, ident, matches)
+                        _update_cna_vendors(db, ident, cve, has_nvd_cpe)
                         _reindex_csaf_products(db, ident)
-                        _decision(db, ident, raw, active, monitored)
+                        _decision(db, ident, raw, active, monitored, v_aliases, p_aliases)
                     if not start:
                         db.execute("INSERT INTO metadata VALUES ('advisory_crawl_started', ?) ON CONFLICT(key) DO NOTHING", (crawl_started,))
                         db.execute("INSERT INTO metadata VALUES ('advisory_page_index', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(index + len(items)),))
@@ -542,30 +927,40 @@ def _reindex_csaf_products(db: sqlite3.Connection, ident: str) -> None:
     if not db.execute('SELECT 1 FROM csaf_document_cves WHERE cve_id=? LIMIT 1', (ident,)).fetchone():
         return
     for (raw,) in db.execute(
-            '''SELECT d.raw FROM csaf_documents d
-               JOIN csaf_document_cves l ON l.doc_id = d.id
-               WHERE l.cve_id=? AND d.raw IS NOT NULL''', (ident,)):
+            '''SELECT r.raw FROM csaf_document_cves l
+               JOIN csaf_document_raw r ON r.doc_id = l.doc_id
+               WHERE l.cve_id=?''', (ident,)):
         document = _load_raw(raw)
         if not isinstance(document, dict):
             continue
         pairs = _csaf_pairs(document)
         if pairs:
-            db.executemany('INSERT OR IGNORE INTO advisory_products VALUES (?,?,?)', ((ident, v, p) for v, p in pairs))
+            _insert_advisory_products(db, ident, [(v, p, 'csaf') for v, p in pairs])
     _refresh_products_text(db, ident)
 
 
-def _reindex_advisory_products(db: sqlite3.Connection, ident: str) -> None:
+def _reindex_advisory_products(
+    db: sqlite3.Connection,
+    ident: str,
+    vendor_aliases: dict[str, str] | None = None,
+    product_aliases: dict[tuple[str, str], str] | None = None,
+) -> None:
     """Rebuild advisory_products from canonical NVD raw (if present) plus all linked CSAF docs."""
-    row = db.execute('SELECT raw, sources FROM cves WHERE id=?', (ident,)).fetchone()
+    row = db.execute('''SELECT c.sources, r.raw FROM cves c
+        LEFT JOIN advisory_raw r ON r.cve_id = c.id
+        WHERE c.id=?''', (ident,)).fetchone()
     if not row:
         return
     db.execute('DELETE FROM advisory_products WHERE cve_id=?', (ident,))
     if 'nvd' in (row['sources'] or '') and row['raw']:
         parsed = _load_raw(row['raw'])
-        nvd_pairs = _matches(parsed) if isinstance(parsed, dict) else []
-        if nvd_pairs:
-            db.executemany('INSERT OR IGNORE INTO advisory_products VALUES (?,?,?)',
-                           ((ident, v, p) for v, p in nvd_pairs))
+        if isinstance(parsed, dict):
+            v_aliases = _approved_vendor_aliases(db) if vendor_aliases is None else vendor_aliases
+            p_aliases = _approved_product_aliases(db) if product_aliases is None else product_aliases
+            nvd_pairs = _matches_with_source(parsed, v_aliases, p_aliases)
+            has_nvd_cpe = any(src == 'nvd_cpe' for _, _, src in nvd_pairs)
+            _insert_advisory_products(db, ident, nvd_pairs)
+            _update_cna_vendors(db, ident, parsed, has_nvd_cpe)
     _reindex_csaf_products(db, ident)
     _refresh_products_text(db, ident)
 
@@ -634,35 +1029,42 @@ def ingest_csaf_document(document: dict[str, Any], provider: dict[str, Any], url
     with database() as db:
         active = _enabled(db)
         monitored = _monitored(db)
-        stored = db.execute('SELECT id, raw FROM csaf_documents WHERE doc_key=?', (doc_key,)).fetchone()
+        stored = db.execute('''SELECT d.id, r.raw FROM csaf_documents d
+            LEFT JOIN csaf_document_raw r ON r.doc_id = d.id
+            WHERE d.doc_key=?''', (doc_key,)).fetchone()
         if stored and _unpack_raw(stored['raw']) == raw:
             return False
         cve_matches = [
             candidate for candidate in metadata['cve_ids']
-            if db.execute("SELECT 1 FROM cves WHERE id=? AND sources LIKE '%nvd%'", (candidate,)).fetchone()
+            if db.execute("SELECT 1 FROM cves WHERE id=? AND sources IN ('nvd', 'nvd,csaf')", (candidate,)).fetchone()
         ]
         # Guard against a CSAF tracking_id colliding with an existing NVD CVE ID when cve_ids is empty.
-        if not cve_matches and db.execute("SELECT 1 FROM cves WHERE id=? AND sources LIKE '%nvd%'", (ident,)).fetchone():
+        if not cve_matches and db.execute("SELECT 1 FROM cves WHERE id=? AND sources IN ('nvd', 'nvd,csaf')", (ident,)).fetchone():
             cve_matches = [ident]
         primary_owner = cve_matches[0] if cve_matches else ident
         if not cve_matches:
-            db.execute('''INSERT INTO cves(id,description,severity,published,modified,raw,products,sources)
-                VALUES (?,?,?,?,?,?,?,'csaf') ON CONFLICT(id) DO UPDATE SET
+            db.execute('''INSERT INTO cves(id,description,severity,published,modified,products,sources)
+                VALUES (?,?,?,?,?,?,'csaf') ON CONFLICT(id) DO UPDATE SET
                 description=excluded.description,severity=excluded.severity,published=excluded.published,
-                modified=excluded.modified,raw=excluded.raw
+                modified=excluded.modified
                 WHERE cves.sources='csaf' ''',
                 (ident, metadata['summary'] or metadata['title'] or '', metadata['severity'],
-                 metadata['initial_release'], metadata['current_release'], packed, ''))
-        db.execute('''INSERT INTO csaf_documents(doc_key,tracking_id,provider_id,cve_id,cve_ids,raw,status,title,publisher,
-                initial_release,current_release,severity,url,synced_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                 metadata['initial_release'], metadata['current_release'], ''))
+            if db.execute("SELECT 1 FROM cves WHERE id=? AND sources='csaf'", (ident,)).fetchone():
+                db.execute('''INSERT INTO advisory_raw(cve_id,raw) VALUES (?,?)
+                    ON CONFLICT(cve_id) DO UPDATE SET raw=excluded.raw''', (ident, packed))
+        db.execute('''INSERT INTO csaf_documents(doc_key,tracking_id,provider_id,cve_id,cve_ids,status,title,publisher,
+                initial_release,current_release,severity,url,synced_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(doc_key) DO UPDATE SET tracking_id=excluded.tracking_id,provider_id=excluded.provider_id,
-            cve_id=excluded.cve_id,cve_ids=excluded.cve_ids,raw=excluded.raw,status=excluded.status,title=excluded.title,
+            cve_id=excluded.cve_id,cve_ids=excluded.cve_ids,status=excluded.status,title=excluded.title,
             publisher=excluded.publisher,initial_release=excluded.initial_release,current_release=excluded.current_release,
             severity=excluded.severity,url=excluded.url,synced_at=excluded.synced_at''',
-            (doc_key, ident, provider['id'], primary_owner, json.dumps(metadata['cve_ids']), packed, metadata['status'],
+            (doc_key, ident, provider['id'], primary_owner, json.dumps(metadata['cve_ids']), metadata['status'],
              metadata['title'], metadata['publisher'] or provider['name'], metadata['initial_release'],
              metadata['current_release'], metadata['severity'], url, now()))
         doc_id = db.execute('SELECT id FROM csaf_documents WHERE doc_key=?', (doc_key,)).fetchone()['id']
+        db.execute('''INSERT INTO csaf_document_raw(doc_id,raw) VALUES (?,?)
+            ON CONFLICT(doc_id) DO UPDATE SET raw=excluded.raw''', (doc_id, packed))
         previous_links = [row['cve_id'] for row in db.execute(
             'SELECT cve_id FROM csaf_document_cves WHERE doc_id=?', (doc_id,))]
         db.execute('DELETE FROM csaf_document_cves WHERE doc_id=?', (doc_id,))
@@ -682,7 +1084,9 @@ def ingest_csaf_document(document: dict[str, Any], provider: dict[str, Any], url
                     db.execute("UPDATE cves SET sources='nvd' WHERE id=? AND sources='nvd,csaf'", (cve_id,))
             affected = sorted(set(cve_matches) | dropped)
             for cve_id in affected:
-                row = db.execute('SELECT raw FROM cves WHERE id=?', (cve_id,)).fetchone()
+                row = db.execute('''SELECT c.id, r.raw FROM cves c
+                    LEFT JOIN advisory_raw r ON r.cve_id = c.id
+                    WHERE c.id=?''', (cve_id,)).fetchone()
                 if not row:
                     continue
                 _reindex_advisory_products(db, cve_id)
@@ -690,7 +1094,8 @@ def ingest_csaf_document(document: dict[str, Any], provider: dict[str, Any], url
         else:
             db.execute('INSERT OR IGNORE INTO csaf_document_cves(doc_id, cve_id) VALUES (?, ?)', (doc_id, ident))
             _reindex_advisory_products(db, ident)
-            _decision(db, ident, db.execute('SELECT raw FROM cves WHERE id=?', (ident,)).fetchone()['raw'], active, monitored)
+            raw_row = db.execute('SELECT raw FROM advisory_raw WHERE cve_id=?', (ident,)).fetchone()
+            _decision(db, ident, raw_row['raw'] if raw_row else None, active, monitored)
         return True
 
 
@@ -811,6 +1216,7 @@ def _copy_manual_triage(db, source, cve):
             notes=excluded.notes,disposition=excluded.disposition,completed_at=excluded.completed_at,
             reviewed_modified=excluded.reviewed_modified,rule_ids=NULL,reason=NULL,evaluated_at=NULL''',
             (cve, combined_notes, source['disposition'], source['completed_at'], source['reviewed_modified']))
+        db.execute('DELETE FROM triage_rules WHERE cve_id=?', (cve,))
     elif combined_notes != tgt_notes:
         db.execute('''INSERT INTO triage(cve_id,notes) VALUES (?,?)
             ON CONFLICT(cve_id) DO UPDATE SET notes=excluded.notes''', (cve, combined_notes))
@@ -841,7 +1247,7 @@ def reconcile_csaf() -> int:
         monitored = _monitored(db)
         pending = db.execute('''SELECT d.id AS doc_id, d.cve_id AS owner, j.value AS cve
             FROM csaf_documents d, json_each(d.cve_ids) j
-            JOIN cves target ON target.id = j.value AND target.sources LIKE '%nvd%'
+            JOIN cves target ON target.id = j.value AND target.sources IN ('nvd', 'nvd,csaf')
             WHERE NOT EXISTS (
                 SELECT 1 FROM csaf_document_cves l
                 WHERE l.doc_id = d.id AND l.cve_id = j.value
@@ -867,7 +1273,9 @@ def reconcile_csaf() -> int:
                 if not db.execute('SELECT 1 FROM csaf_documents WHERE cve_id=?', (owner,)).fetchone():
                     _retire_csaf_only_record(db, owner, list(dict.fromkeys(targets)), active)
         for cve in touched_cves:
-            row = db.execute('SELECT raw FROM cves WHERE id=?', (cve,)).fetchone()
+            row = db.execute('''SELECT c.id, r.raw FROM cves c
+                LEFT JOIN advisory_raw r ON r.cve_id = c.id
+                WHERE c.id=?''', (cve,)).fetchone()
             if row:
                 _reindex_advisory_products(db, cve)
                 _decision(db, cve, row['raw'], active, monitored)
@@ -906,6 +1314,11 @@ def sync_all(force: bool = False, on_progress: Callable[..., Any] | None = None)
             except Exception:
                 log.exception('Could not record CSAF provider error')
             results.append({'source': 'csaf', 'name': provider['name'], 'count': 0, 'failed': 0, 'error': str(exc)})
+    try:
+        with database() as db:
+            db.execute('PRAGMA optimize=0x10002')
+    except Exception:
+        log.exception('SQLite PRAGMA optimize failed')
     return results
 
 
@@ -932,8 +1345,9 @@ def _reevaluate_vendor_products(
         chunk = products[i:i + 500]
         placeholders = ','.join('?' for _ in chunk)
         rows_to_check = db.execute(
-            f'''SELECT DISTINCT c.id, c.raw FROM advisory_products ap
+            f'''SELECT DISTINCT c.id, r.raw FROM advisory_products ap
                 JOIN cves c ON c.id=ap.cve_id
+                LEFT JOIN advisory_raw r ON r.cve_id=c.id
                 LEFT JOIN triage t ON t.cve_id=c.id
                 WHERE ap.vendor=? AND ap.product IN ({placeholders})
                 AND t.completed_at IS NULL AND t.disposition IS NULL''',  # noqa: S608
@@ -973,15 +1387,17 @@ def _reevaluate_coverage_change(
             _reevaluate_ruled_advisories(db, active, after)
     elif not after:
         # Transitioned back to unrestricted: re-check currently auto-archived advisories.
-        for row in db.execute('''SELECT c.id, c.raw FROM triage t
+        for row in db.execute('''SELECT c.id, r.raw FROM triage t
                 JOIN cves c ON c.id=t.cve_id
+                LEFT JOIN advisory_raw r ON r.cve_id=c.id
                 WHERE t.completed_at IS NULL AND t.rule_ids IS NOT NULL''').fetchall():
             _decision(db, row['id'], row['raw'], active, after)
     elif vendor.casefold() in after:
         # Added a monitored vendor: reopen any auto-archived advisory that references it.
-        for row in db.execute('''SELECT DISTINCT c.id, c.raw FROM advisory_products ap
+        for row in db.execute('''SELECT DISTINCT c.id, r.raw FROM advisory_products ap
                 JOIN triage t ON t.cve_id=ap.cve_id
                 JOIN cves c ON c.id=ap.cve_id
+                LEFT JOIN advisory_raw r ON r.cve_id=c.id
                 WHERE ap.vendor=? AND t.completed_at IS NULL AND t.rule_ids IS NOT NULL''', (vendor,)).fetchall():
             _decision(db, row['id'], row['raw'], active, after)
     else:
@@ -1001,8 +1417,9 @@ def _reevaluate_coverage_change(
                         (rule_vendor, *chunk),
                     ):
                         ruled_cves.add(r['cve_id'])
-            for row in db.execute('''SELECT DISTINCT c.id, c.raw FROM advisory_products ap
+            for row in db.execute('''SELECT DISTINCT c.id, r.raw FROM advisory_products ap
                     JOIN cves c ON c.id=ap.cve_id
+                    LEFT JOIN advisory_raw r ON r.cve_id=c.id
                     LEFT JOIN triage t ON t.cve_id=c.id
                     WHERE ap.vendor=? AND t.completed_at IS NULL AND t.disposition IS NULL''', (vendor,)).fetchall():
                 if row['id'] in ruled_cves:
@@ -1023,6 +1440,7 @@ def add_coverage(vendor):
         after = _monitored(db)
         if before != after:
             _reevaluate_coverage_change(db, vendor, before, after)
+            _refresh_alias_suggestions_in_db(db, [vendor])
 
 
 def remove_coverage(vendor):
@@ -1034,10 +1452,498 @@ def remove_coverage(vendor):
             _reevaluate_coverage_change(db, vendor, before, after)
 
 
-def rules_list() -> list[dict[str, Any]]:
+def approved_alias_maps() -> tuple[dict[str, str], dict[tuple[str, str], str]]:
+    """Return (vendor_aliases, product_aliases) maps of currently approved aliases."""
     with database() as db:
-        base = [dict(row) for row in db.execute('''SELECT r.*, (SELECT COUNT(*) FROM triage t WHERE t.rule_ids IS NOT NULL
-            AND EXISTS (SELECT 1 FROM json_each(t.rule_ids) WHERE value=r.id)) AS archived_count
+        return _approved_vendor_aliases(db), _approved_product_aliases(db)
+
+
+def vendor_aliases(canonical_vendor: str = '', status: str = '') -> list[dict[str, Any]]:
+    """List vendor aliases (optionally filtered by canonical_vendor and/or status) with unmapped CVE counts."""
+    clauses: list[str] = []
+    params: list[Any] = []
+    if canonical_vendor.strip():
+        clauses.append('va.canonical_vendor = ?')
+        params.append(canonical_vendor.strip())
+    if status.strip():
+        if status not in ('approved', 'suggested', 'rejected'):
+            raise ValueError('Unknown alias status')
+        clauses.append('va.status = ?')
+        params.append(status)
+    where = ' AND '.join(clauses) if clauses else '1=1'
+    return rows(
+        f'''SELECT va.*,
+               (SELECT COUNT(*) FROM advisory_cna_vendors acv WHERE acv.raw_vendor = va.alias) AS cve_count
+            FROM vendor_aliases va
+            WHERE {where}
+            ORDER BY CASE va.status WHEN 'suggested' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END,
+                     cve_count DESC, va.confidence DESC, va.alias COLLATE NOCASE''',  # noqa: S608
+        params,
+    )
+
+
+def product_aliases(vendor: str = '', status: str = '') -> list[dict[str, Any]]:
+    """List product aliases (optionally filtered by canonical vendor and/or status)."""
+    clauses: list[str] = []
+    params: list[Any] = []
+    if vendor.strip():
+        clauses.append('vendor = ?')
+        params.append(vendor.strip())
+    if status.strip():
+        if status not in ('approved', 'suggested', 'rejected'):
+            raise ValueError('Unknown alias status')
+        clauses.append('status = ?')
+        params.append(status)
+    where = ' AND '.join(clauses) if clauses else '1=1'
+    return rows(
+        f'''SELECT * FROM product_aliases
+            WHERE {where}
+            ORDER BY CASE status WHEN 'suggested' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END,
+                     evidence_count DESC, confidence DESC, vendor COLLATE NOCASE, alias_product COLLATE NOCASE''',  # noqa: S608
+        params,
+    )
+
+
+def _reindex_cves_by_ids(db: sqlite3.Connection, cve_ids: list[str]) -> int:
+    """Re-index advisory_products and re-evaluate rules for a targeted list of CVE IDs."""
+    if not cve_ids:
+        return 0
+    active = _enabled(db)
+    monitored = _monitored(db)
+    v_aliases = _approved_vendor_aliases(db)
+    p_aliases = _approved_product_aliases(db)
+    count = 0
+    for ident in cve_ids:
+        _reindex_advisory_products(db, ident, v_aliases, p_aliases)
+        raw_row = db.execute('SELECT raw FROM advisory_raw WHERE cve_id=?', (ident,)).fetchone()
+        _decision(db, ident, raw_row['raw'] if raw_row else None, active, monitored, v_aliases, p_aliases)
+        count += 1
+    return count
+
+
+def _reindex_for_raw_vendor(db: sqlite3.Connection, alias: str) -> int:
+    """Re-index every NVD CNA-mapped advisory whose raw vendor matches alias."""
+    slug = enrichment.slugify_identifier(alias)
+    keys = [alias] + ([slug] if slug and slug.casefold() != alias.casefold() else [])
+    placeholders = ','.join('?' for _ in keys)
+    cve_ids = [
+        row['cve_id']
+        for row in db.execute(
+            f'SELECT DISTINCT cve_id FROM advisory_cna_vendors WHERE raw_vendor IN ({placeholders})',  # noqa: S608
+            keys,
+        ).fetchall()
+    ]
+    return _reindex_cves_by_ids(db, cve_ids)
+
+
+def _reindex_for_product_alias(db: sqlite3.Connection, vendor: str, alias_product: str, canonical_product: str) -> int:
+    """Re-index CNA-mapped advisories for vendor matching either alias_product or canonical_product."""
+    slug = enrichment.slugify_identifier(alias_product)
+    products = list({p for p in (alias_product, slug, canonical_product) if p})
+    placeholders = ','.join('?' for _ in products)
+    cve_ids = [
+        row['cve_id']
+        for row in db.execute(
+            f'''SELECT DISTINCT cve_id FROM advisory_products
+                WHERE vendor=? AND product IN ({placeholders})
+                  AND source IN ('nvd_affected', 'nvd_affected_cpe')''',  # noqa: S608
+            (vendor, *products),
+        ).fetchall()
+    ]
+    return _reindex_cves_by_ids(db, cve_ids)
+
+
+def add_vendor_alias(alias: str, canonical_vendor: str, reason: str = '') -> int:
+    """Create or update a user-approved vendor alias and re-index matching advisories."""
+    alias = (alias or '').strip()
+    canonical = (canonical_vendor or '').strip()
+    reason = (reason or '').strip() or 'Added by user'
+    if not alias or not canonical:
+        raise ValueError('Both alias and canonical vendor are required')
+    if alias.casefold() == canonical.casefold():
+        raise ValueError('Alias and canonical vendor must differ')
+    with database() as db:
+        db.execute(
+            '''INSERT INTO vendor_aliases
+               (alias, canonical_vendor, origin, status, confidence, evidence_count, reason, updated_at)
+               VALUES (?, ?, 'user', 'approved', 1.0, 0, ?, ?)
+               ON CONFLICT(alias) DO UPDATE SET
+                   canonical_vendor=excluded.canonical_vendor,
+                   origin='user',
+                   status='approved',
+                   confidence=1.0,
+                   reason=excluded.reason,
+                   updated_at=excluded.updated_at''',
+            (alias, canonical, reason, now()),
+        )
+        return _reindex_for_raw_vendor(db, alias)
+
+
+def set_vendor_alias_status(alias: str, status: str) -> int:
+    """Approve or reject an existing vendor alias and re-index matching advisories."""
+    alias = (alias or '').strip()
+    if status not in ('approved', 'rejected'):
+        raise ValueError("Alias status must be 'approved' or 'rejected'")
+    with database() as db:
+        row = db.execute('SELECT alias FROM vendor_aliases WHERE alias=?', (alias,)).fetchone()
+        if not row:
+            raise ValueError('Vendor alias not found')
+        db.execute(
+            'UPDATE vendor_aliases SET status=?, updated_at=? WHERE alias=?',
+            (status, now(), alias),
+        )
+        return _reindex_for_raw_vendor(db, alias)
+
+
+def delete_vendor_alias(alias: str) -> int:
+    """Delete a vendor alias and re-index matching advisories."""
+    alias = (alias or '').strip()
+    with database() as db:
+        row = db.execute('SELECT alias FROM vendor_aliases WHERE alias=?', (alias,)).fetchone()
+        if not row:
+            raise ValueError('Vendor alias not found')
+        db.execute('DELETE FROM vendor_aliases WHERE alias=?', (alias,))
+        return _reindex_for_raw_vendor(db, alias)
+
+
+def add_product_alias(vendor: str, alias_product: str, canonical_product: str, reason: str = '') -> int:
+    """Create or update a user-approved product alias under canonical vendor and re-index."""
+    vendor = (vendor or '').strip()
+    alias_product = (alias_product or '').strip()
+    canonical_product = (canonical_product or '').strip()
+    reason = (reason or '').strip() or 'Added by user'
+    if not vendor or not alias_product or not canonical_product:
+        raise ValueError('Vendor, alias product, and canonical product are required')
+    if alias_product.casefold() == canonical_product.casefold():
+        raise ValueError('Alias product and canonical product must differ')
+    with database() as db:
+        db.execute(
+            '''INSERT INTO product_aliases
+               (vendor, alias_product, canonical_product, origin, status, confidence, evidence_count, reason, updated_at)
+               VALUES (?, ?, ?, 'user', 'approved', 1.0, 0, ?, ?)
+               ON CONFLICT(vendor, alias_product) DO UPDATE SET
+                   canonical_product=excluded.canonical_product,
+                   origin='user',
+                   status='approved',
+                   confidence=1.0,
+                   reason=excluded.reason,
+                   updated_at=excluded.updated_at''',
+            (vendor, alias_product, canonical_product, reason, now()),
+        )
+        return _reindex_for_product_alias(db, vendor, alias_product, canonical_product)
+
+
+def set_product_alias_status(vendor: str, alias_product: str, status: str) -> int:
+    """Approve or reject an existing product alias and re-index matching advisories."""
+    vendor = (vendor or '').strip()
+    alias_product = (alias_product or '').strip()
+    if status not in ('approved', 'rejected'):
+        raise ValueError("Alias status must be 'approved' or 'rejected'")
+    with database() as db:
+        row = db.execute(
+            'SELECT canonical_product FROM product_aliases WHERE vendor=? AND alias_product=?',
+            (vendor, alias_product),
+        ).fetchone()
+        if not row:
+            raise ValueError('Product alias not found')
+        db.execute(
+            'UPDATE product_aliases SET status=?, updated_at=? WHERE vendor=? AND alias_product=?',
+            (status, now(), vendor, alias_product),
+        )
+        return _reindex_for_product_alias(db, vendor, alias_product, row['canonical_product'])
+
+
+def delete_product_alias(vendor: str, alias_product: str) -> int:
+    """Delete a product alias and re-index matching advisories."""
+    vendor = (vendor or '').strip()
+    alias_product = (alias_product or '').strip()
+    with database() as db:
+        row = db.execute(
+            'SELECT canonical_product FROM product_aliases WHERE vendor=? AND alias_product=?',
+            (vendor, alias_product),
+        ).fetchone()
+        if not row:
+            raise ValueError('Product alias not found')
+        db.execute('DELETE FROM product_aliases WHERE vendor=? AND alias_product=?', (vendor, alias_product))
+        return _reindex_for_product_alias(db, vendor, alias_product, row['canonical_product'])
+
+
+def _refresh_alias_suggestions_in_db(db: sqlite3.Connection, vendors: list[str] | None = None) -> int:
+    """Populate fuzzy/domain vendor alias suggestions for monitored vendors using advisory_cna_vendors."""
+    target_vendors = [v.strip() for v in vendors if v.strip()] if vendors is not None else [
+        row['vendor'] for row in db.execute('SELECT vendor FROM coverage')
+    ]
+    if not target_vendors:
+        return 0
+    cna_stats = [
+        (row['raw_vendor'], int(row['cnt']), row['src_dom'] or '')
+        for row in db.execute(
+            '''SELECT raw_vendor, COUNT(*) AS cnt, MAX(source_domain) AS src_dom
+               FROM advisory_cna_vendors
+               GROUP BY raw_vendor'''
+        )
+    ]
+    if not cna_stats:
+        return 0
+    existing = {row['alias'].casefold() for row in db.execute('SELECT alias FROM vendor_aliases')}
+    known_cpe = {
+        row['vendor'].casefold()
+        for row in db.execute("SELECT DISTINCT vendor FROM advisory_products WHERE source='nvd_cpe'")
+    }
+    suggestions = enrichment.suggest_vendor_aliases(target_vendors, cna_stats, existing, known_cpe)
+    if not suggestions:
+        return 0
+    stamp = now()
+    inserted = 0
+    for sug in suggestions:
+        cur = db.execute(
+            '''INSERT OR IGNORE INTO vendor_aliases
+               (alias, canonical_vendor, origin, status, confidence, evidence_count, reason, updated_at)
+               VALUES (?, ?, ?, 'suggested', ?, ?, ?, ?)''',
+            (sug['alias'], sug['canonical_vendor'], sug['origin'], sug['confidence'],
+             sug['evidence_count'], sug['reason'], stamp),
+        )
+        inserted += cur.rowcount
+    return inserted
+
+
+def refresh_alias_suggestions(vendors: list[str] | None = None) -> int:
+    """Refresh fuzzy/domain alias suggestions for all monitored vendors (or a given subset)."""
+    with database() as db:
+        return _refresh_alias_suggestions_in_db(db, vendors)
+
+
+def enrichment_needed() -> bool:
+    """Return True when the one-time v2 CNA affectedData backfill has not completed yet."""
+    with database() as db:
+        if db.execute("SELECT 1 FROM metadata WHERE key='enrich_backfill_v2_done'").fetchone():
+            return False
+        return db.execute('SELECT 1 FROM cves LIMIT 1').fetchone() is not None
+
+
+def _upsert_learned_aliases(
+    db: sqlite3.Connection,
+    learned_vendors: list[dict[str, Any]],
+    learned_products: list[dict[str, Any]],
+) -> tuple[list[str], list[tuple[str, str, str]]]:
+    """Upsert learned aliases without overwriting user/bundled/rejected rows; return newly approved items."""
+    stamp = now()
+    changed_vendors: list[str] = []
+    changed_products: list[tuple[str, str, str]] = []
+    for item in learned_vendors:
+        existing = db.execute(
+            'SELECT canonical_vendor, origin, status FROM vendor_aliases WHERE alias=?',
+            (item['alias'],),
+        ).fetchone()
+        if existing and (existing['origin'] in ('user', 'bundled') or existing['status'] == 'rejected'):
+            continue
+        db.execute(
+            '''INSERT INTO vendor_aliases
+               (alias, canonical_vendor, origin, status, confidence, evidence_count, reason, updated_at)
+               VALUES (?, ?, 'learned', ?, ?, ?, ?, ?)
+               ON CONFLICT(alias) DO UPDATE SET
+                   canonical_vendor=excluded.canonical_vendor,
+                   origin='learned',
+                   status=excluded.status,
+                   confidence=excluded.confidence,
+                   evidence_count=excluded.evidence_count,
+                   reason=excluded.reason,
+                   updated_at=excluded.updated_at''',
+            (item['alias'], item['canonical_vendor'], item['status'], item['confidence'],
+             item['evidence_count'], item['reason'], stamp),
+        )
+        if item['status'] == 'approved' and (
+            not existing or existing['status'] != 'approved'
+            or existing['canonical_vendor'].casefold() != item['canonical_vendor'].casefold()
+        ):
+            changed_vendors.append(item['alias'])
+
+    for item in learned_products:
+        existing = db.execute(
+            'SELECT canonical_product, origin, status FROM product_aliases WHERE vendor=? AND alias_product=?',
+            (item['vendor'], item['alias_product']),
+        ).fetchone()
+        if existing and (existing['origin'] in ('user', 'bundled') or existing['status'] == 'rejected'):
+            continue
+        db.execute(
+            '''INSERT INTO product_aliases
+               (vendor, alias_product, canonical_product, origin, status, confidence, evidence_count, reason, updated_at)
+               VALUES (?, ?, ?, 'learned', ?, ?, ?, ?, ?)
+               ON CONFLICT(vendor, alias_product) DO UPDATE SET
+                   canonical_product=excluded.canonical_product,
+                   origin='learned',
+                   status=excluded.status,
+                   confidence=excluded.confidence,
+                   evidence_count=excluded.evidence_count,
+                   reason=excluded.reason,
+                   updated_at=excluded.updated_at''',
+            (item['vendor'], item['alias_product'], item['canonical_product'], item['status'],
+             item['confidence'], item['evidence_count'], item['reason'], stamp),
+        )
+        if item['status'] == 'approved' and (
+            not existing or existing['status'] != 'approved'
+            or existing['canonical_product'].casefold() != item['canonical_product'].casefold()
+        ):
+            changed_products.append((item['vendor'], item['alias_product'], item['canonical_product']))
+
+    return changed_vendors, changed_products
+
+
+def enrich_advisories(
+    on_progress: Callable[[str, int, int], None] | None = None,
+    *,
+    full: bool = False,
+    batch_size: int = 500,
+) -> dict[str, int]:
+    """Run chunked background enrichment: co-occurrence alias learning, CNA affectedData backfill, and fuzzy suggestions.
+
+    Processes rows in small WAL transactions so the web UI stays responsive while enriching large databases.
+    """
+    with _enrich_lock:
+        initialize()
+        with database() as db:
+            _seed_bundled_aliases(db)
+            backfill_done = bool(db.execute("SELECT 1 FROM metadata WHERE key='enrich_backfill_v2_done'").fetchone())
+
+        # Stage 1: Mine 1:1 co-occurrence aliases from analyzed NVD CVEs (with both configurations & affected).
+        vendor_counts: dict[str, Counter[str]] = defaultdict(Counter)
+        product_counts: dict[tuple[str, str], Counter[tuple[str, str]]] = defaultdict(Counter)
+        with database() as db:
+            total_analyzed = db.execute(
+                '''SELECT COUNT(*) FROM cves c
+                   WHERE c.sources IN ('nvd', 'nvd,csaf') AND c.products != ''
+                     AND (c.published IS NULL OR c.published >= '2024-01-01' OR c.modified >= '2024-01-01')'''
+            ).fetchone()[0]
+        last_id = ''
+        scanned = 0
+        while True:
+            with database() as db:
+                batch = db.execute(
+                    '''SELECT c.id, r.raw FROM cves c
+                       JOIN advisory_raw r ON r.cve_id = c.id
+                       WHERE c.id > ?
+                         AND c.sources IN ('nvd', 'nvd,csaf') AND c.products != ''
+                         AND (c.published IS NULL OR c.published >= '2024-01-01' OR c.modified >= '2024-01-01')
+                       ORDER BY c.id LIMIT ?''',
+                    (last_id, batch_size * 4),
+                ).fetchall()
+            if not batch:
+                break
+            last_id = batch[-1]['id']
+            for row in batch:
+                doc = _load_raw(row['raw'])
+                if not isinstance(doc, dict):
+                    continue
+                v_obs, p_obs = enrichment.extract_cooccurrence_observations(doc)
+                if v_obs:
+                    vendor_counts[v_obs[0]][v_obs[1]] += 1
+                if p_obs:
+                    product_counts[p_obs[0]][p_obs[1]] += 1
+            scanned += len(batch)
+            if on_progress:
+                on_progress('learning', scanned, max(total_analyzed, scanned))
+
+        learned_vendors, learned_products = enrichment.summarize_cooccurrence(vendor_counts, product_counts)
+        with database() as db:
+            changed_vendors, changed_products = _upsert_learned_aliases(db, learned_vendors, learned_products)
+
+        # Stage 2: Backfill/re-index NVD CVEs lacking NVD CPE configurations (chunked & resumable).
+        enriched_cves = 0
+        run_backfill = full or not backfill_done
+        if run_backfill:
+            with database() as db:
+                if full:
+                    db.execute("DELETE FROM metadata WHERE key IN ('enrich_backfill_v2_cursor', 'enrich_backfill_v2_done')")
+                cursor_row = db.execute("SELECT value FROM metadata WHERE key='enrich_backfill_v2_cursor'").fetchone()
+                last_id = cursor_row['value'] if cursor_row else ''
+                total_candidates = db.execute(
+                    '''SELECT COUNT(*) FROM cves c
+                       WHERE c.sources IN ('nvd', 'nvd,csaf')
+                         AND NOT EXISTS (
+                             SELECT 1 FROM advisory_products ap
+                             WHERE ap.cve_id = c.id AND ap.source = 'nvd_cpe'
+                         )'''
+                ).fetchone()[0]
+            processed = 0
+            while True:
+                with database() as db:
+                    batch = db.execute(
+                        '''SELECT c.id, r.raw FROM cves c
+                           JOIN advisory_raw r ON r.cve_id = c.id
+                           WHERE c.id > ?
+                             AND c.sources IN ('nvd', 'nvd,csaf')
+                             AND NOT EXISTS (
+                                 SELECT 1 FROM advisory_products ap
+                                 WHERE ap.cve_id = c.id AND ap.source = 'nvd_cpe'
+                             )
+                           ORDER BY c.id LIMIT ?''',
+                        (last_id, batch_size),
+                    ).fetchall()
+                    if not batch:
+                        db.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES ('enrich_backfill_v2_done', ?)", (now(),))
+                        db.execute("DELETE FROM metadata WHERE key='enrich_backfill_v2_cursor'")
+                        break
+                    last_id = batch[-1]['id']
+                    active = _enabled(db)
+                    monitored = _monitored(db)
+                    v_aliases = _approved_vendor_aliases(db)
+                    p_aliases = _approved_product_aliases(db)
+                    for row in batch:
+                        ident = row['id']
+                        doc = _load_raw(row['raw'])
+                        if not isinstance(doc, dict):
+                            continue
+                        nvd_pairs = _matches_with_source(doc, v_aliases, p_aliases)
+                        has_nvd_cpe = any(src == 'nvd_cpe' for _, _, src in nvd_pairs)
+                        db.execute("DELETE FROM advisory_products WHERE cve_id=? AND source != 'csaf'", (ident,))
+                        _insert_advisory_products(db, ident, nvd_pairs)
+                        _update_cna_vendors(db, ident, doc, has_nvd_cpe)
+                        _reindex_csaf_products(db, ident)
+                        _refresh_products_text(db, ident)
+                        _decision(db, ident, row['raw'], active, monitored, v_aliases, p_aliases)
+                        if nvd_pairs:
+                            enriched_cves += 1
+                    db.execute(
+                        "INSERT OR REPLACE INTO metadata(key, value) VALUES ('enrich_backfill_v2_cursor', ?)",
+                        (last_id,),
+                    )
+                processed += len(batch)
+                if on_progress:
+                    on_progress('backfill', processed, max(total_candidates, processed))
+        elif changed_vendors or changed_products:
+            # Incremental pass: re-index only CVEs affected by newly learned approved aliases.
+            with database() as db:
+                for alias in changed_vendors:
+                    enriched_cves += _reindex_for_raw_vendor(db, alias)
+                for vendor_name, alias_prod, canon_prod in changed_products:
+                    enriched_cves += _reindex_for_product_alias(db, vendor_name, alias_prod, canon_prod)
+
+        # Stage 3: Refresh fuzzy & domain suggestions for all monitored vendors.
+        with database() as db:
+            suggestions_added = _refresh_alias_suggestions_in_db(db)
+
+        summary = {
+            'learned_vendors': len(learned_vendors),
+            'learned_products': len(learned_products),
+            'enriched_cves': enriched_cves,
+            'suggestions': suggestions_added,
+        }
+        log.info(
+            'Enrichment complete: %s learned vendor aliases, %s learned product aliases, %s advisories enriched, %s new suggestions',
+            summary['learned_vendors'], summary['learned_products'], summary['enriched_cves'], summary['suggestions'],
+        )
+        return summary
+
+
+def rules_list(include_stats: bool = True) -> list[dict[str, Any]]:
+    with database() as db:
+        if not include_stats:
+            base = [dict(row) for row in db.execute('SELECT * FROM rules ORDER BY id')]
+            for rule in base:
+                rule['patterns'] = product_patterns(rule['product'])
+            return base
+        base = [dict(row) for row in db.execute('''SELECT r.*,
+            (SELECT COUNT(*) FROM triage_rules tr WHERE tr.rule_id = r.id) AS archived_count
             FROM rules r ORDER BY r.id''')]
         vendor_cache: dict[str, list[str]] = {}
         for rule in base:
@@ -1135,7 +2041,7 @@ def _validate_rule_fields(
             raise ValueError('Specify a numeric version cutoff without a branch')
         if not reason:
             raise ValueError('Exclusion requires a reason')
-        return 'exclude', vendor, normalized_product, None, minimum_version, reason, name
+        return 'older', vendor, normalized_product, None, minimum_version, reason, name
     # kind == 'deployed'
     if branch or parse_deployed_versions(minimum_version) is None:
         raise ValueError('Specify one or more comma-separated numeric deployed versions (e.g. 17.1.3.1)')
@@ -1183,10 +2089,10 @@ def update_rule(
         old = db.execute('SELECT vendor,product FROM rules WHERE id=?', (ident,)).fetchone()
         if not old:
             raise ValueError('Rule not found')
-        archived_by_rule = db.execute('''SELECT c.id, c.raw FROM triage t
-            JOIN cves c ON c.id=t.cve_id
-            WHERE t.completed_at IS NULL AND t.rule_ids IS NOT NULL
-            AND EXISTS (SELECT 1 FROM json_each(t.rule_ids) WHERE value=?)''', (ident,)).fetchall()
+        archived_by_rule = db.execute('''SELECT c.id, r.raw FROM triage_rules tr
+            JOIN cves c ON c.id=tr.cve_id
+            LEFT JOIN advisory_raw r ON r.cve_id=c.id
+            WHERE tr.rule_id=?''', (ident,)).fetchall()
         db.execute(
             'UPDATE rules SET name=?,kind=?,vendor=?,product=?,branch=?,minimum_version=?,reason=? WHERE id=?',
             (name, stored_kind, vendor, norm_product, norm_branch, norm_min, reason, ident),
@@ -1233,7 +2139,7 @@ def vendor_products(vendor: str) -> list[dict[str, Any]]:
     if not vendor:
         return []
     with database() as db:
-        vendor_rules = [dict(r) for r in db.execute('SELECT * FROM rules WHERE lower(vendor)=lower(?) ORDER BY id', (vendor,))]
+        vendor_rules = [dict(r) for r in db.execute('SELECT * FROM rules WHERE vendor=? ORDER BY id', (vendor,))]
         stats = db.execute('''SELECT ap.product,
                 COUNT(*) AS cve_count,
                 SUM(CASE WHEN t.completed_at IS NULL AND t.rule_ids IS NULL THEN 1 ELSE 0 END) AS inbox_count
@@ -1278,7 +2184,15 @@ def delete_rule(ident):
         rule = db.execute('SELECT vendor,product FROM rules WHERE id=?', (ident,)).fetchone()
         if not rule:
             raise ValueError('Rule not found')
+        archived_by_rule = db.execute('''SELECT c.id, r.raw FROM triage_rules tr
+            JOIN cves c ON c.id=tr.cve_id
+            LEFT JOIN advisory_raw r ON r.cve_id=c.id
+            WHERE tr.rule_id=?''', (ident,)).fetchall()
         db.execute('DELETE FROM rules WHERE id=?', (ident,))
+        active = _enabled(db)
+        monitored = _monitored(db)
+        for row in archived_by_rule:
+            _decision(db, row['id'], row['raw'], active, monitored)
         reevaluate(db, rule['vendor'], rule['product'])
 
 
@@ -1298,7 +2212,9 @@ def set_disposition(cve_id, disposition):
     if disposition not in (None, 'verified', 'not_applicable', 'resolved'):
         raise ValueError('Unknown disposition')
     with database() as db:
-        cve = db.execute('SELECT modified,raw FROM cves WHERE id=?', (cve_id,)).fetchone()
+        cve = db.execute('''SELECT c.modified, r.raw FROM cves c
+            LEFT JOIN advisory_raw r ON r.cve_id=c.id
+            WHERE c.id=?''', (cve_id,)).fetchone()
         if not cve:
             raise ValueError('Advisory not found')
         if disposition is None:
@@ -1310,24 +2226,33 @@ def set_disposition(cve_id, disposition):
                 disposition=excluded.disposition,completed_at=excluded.completed_at,
                 reviewed_modified=excluded.reviewed_modified,rule_ids=NULL,reason=NULL,evaluated_at=NULL''',
                 (cve_id, disposition, now() if disposition != 'verified' else None, cve['modified']))
+            db.execute('DELETE FROM triage_rules WHERE cve_id=?', (cve_id,))
+
+
+def _triage_join(state: str) -> str:
+    return (
+        'INNER JOIN triage t ON t.cve_id=c.id'
+        if state in ('verified', 'reviewed', 'auto_archived')
+        else 'LEFT JOIN triage t ON t.cve_id=c.id'
+    )
 
 
 def _where(search='', vendor='', product='', severity='', state='inbox', scope='all', source=''):
-    clause = ['1=1']
+    clause: list[str] = []
     params: list[Any] = []
     if search:
         escaped = search.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
         clause.append("(c.id LIKE ? ESCAPE '\\' OR c.description LIKE ? ESCAPE '\\')")
         params.extend((f'%{escaped}%', f'%{escaped}%'))
     if vendor or product:
-        terms = ['ap.cve_id=c.id']
+        terms = []
         if vendor:
             terms.append('ap.vendor=?')
             params.append(vendor)
         if product:
             terms.append('instr(lower(ap.product),lower(?))>0')
             params.append(product)
-        clause.append('EXISTS (SELECT 1 FROM advisory_products ap WHERE ' + ' AND '.join(terms) + ')')  # noqa: S608
+        clause.append('c.id IN (SELECT ap.cve_id FROM advisory_products ap WHERE ' + ' AND '.join(terms) + ')')  # noqa: S608
     if severity:
         clause.append('c.severity=?')
         params.append(severity)
@@ -1338,36 +2263,46 @@ def _where(search='', vendor='', product='', severity='', state='inbox', scope='
             clause.append("c.sources IN ('csaf', 'nvd,csaf')")
         else:
             raise ValueError('Unknown source')
-    states = {'inbox': 't.completed_at IS NULL AND t.rule_ids IS NULL',
-              'verified': "t.disposition='verified'",
-              'reviewed': 't.completed_at IS NOT NULL',
-              'auto_archived': 't.completed_at IS NULL AND t.rule_ids IS NOT NULL',
-              'all': '1=1'}
+    states: dict[str, str | None] = {
+        'inbox': 't.completed_at IS NULL AND t.rule_ids IS NULL',
+        'verified': "t.disposition='verified'",
+        'reviewed': 't.completed_at IS NOT NULL',
+        'auto_archived': 't.completed_at IS NULL AND t.rule_ids IS NOT NULL',
+        'all': None,
+    }
     if state not in states:
         raise ValueError('Unknown state')
-    clause.append(states[state])
-    scopes = {'all': None,
-              'covered': 'EXISTS (SELECT 1 FROM advisory_products ap JOIN coverage v ON v.vendor=ap.vendor WHERE ap.cve_id=c.id)',
-              'unmapped': 'NOT EXISTS (SELECT 1 FROM advisory_products ap WHERE ap.cve_id=c.id)'}
+    state_clause = states[state]
+    if state_clause:
+        clause.append(state_clause)
+    scopes = {
+        'all': None,
+        'covered': 'c.id IN (SELECT ap.cve_id FROM advisory_products ap JOIN coverage v ON v.vendor=ap.vendor)',
+        'unmapped': 'NOT EXISTS (SELECT 1 FROM advisory_products ap WHERE ap.cve_id=c.id)',
+    }
     if scope not in scopes:
         raise ValueError('Unknown scope')
     scope_clause = scopes[scope]
     if scope_clause:
         clause.append(scope_clause)
-    return ' AND '.join(clause), params
+    return (' AND '.join(clause) if clause else '1=1'), params
 
 
 def advisory_count(search='', vendor='', product='', severity='', state='inbox', scope='all', source=''):
     where, params = _where(search, vendor, product, severity, state, scope, source)
-    return rows(f'SELECT COUNT(*) AS total FROM cves c LEFT JOIN triage t ON t.cve_id=c.id WHERE {where}', params)[0]['total']  # noqa: S608
+    join = _triage_join(state)
+    return rows(f'SELECT COUNT(*) AS total FROM cves c {join} WHERE {where}', params)[0]['total']  # noqa: S608
 
 
 def advisories(search='', vendor='', product='', severity='', state='inbox', limit=50, offset=0, scope='all', source=''):
     where, params = _where(search, vendor, product, severity, state, scope, source)
+    join = _triage_join(state)
     return rows(f'''SELECT c.id,c.description,c.severity,c.published,c.modified,c.products,c.sources,
-        COALESCE((SELECT d.url FROM csaf_documents d
-                  JOIN csaf_document_cves l ON l.doc_id = d.id
-                  WHERE l.cve_id=c.id ORDER BY d.current_release DESC LIMIT 1),'') AS csaf_url,
+        CASE WHEN c.sources != 'nvd' THEN
+            COALESCE((SELECT d.url FROM csaf_documents d
+                      JOIN csaf_document_cves l ON l.doc_id = d.id
+                      WHERE l.cve_id=c.id ORDER BY d.current_release DESC LIMIT 1),'')
+        ELSE '' END AS csaf_url,
         CASE WHEN t.completed_at IS NOT NULL THEN 'reviewed'
              WHEN t.rule_ids IS NOT NULL THEN 'auto_archived' ELSE 'inbox' END AS state,
         CASE WHEN t.completed_at IS NOT NULL AND t.disposition IS NULL THEN 'completed'
@@ -1375,12 +2310,14 @@ def advisories(search='', vendor='', product='', severity='', state='inbox', lim
         COALESCE(t.notes,'') AS notes,t.completed_at,t.reviewed_modified,t.rule_ids,
         t.reason,t.evaluated_at,
         CASE WHEN t.reviewed_modified IS NOT NULL AND c.modified != t.reviewed_modified THEN 1 ELSE 0 END AS changed_since_review
-        FROM cves c LEFT JOIN triage t ON t.cve_id=c.id WHERE {where}
+        FROM cves c {join} WHERE {where}
         ORDER BY c.published DESC,c.id DESC LIMIT ? OFFSET ?''',  # noqa: S608
         (*params, min(max(int(limit), 1), 5000), max(int(offset), 0)))
 
 def advisory_detail(cve_id: str) -> dict[str, Any]:
-    data = rows('SELECT raw FROM cves WHERE id=?', (cve_id,))
+    data = rows('''SELECT c.id, r.raw FROM cves c
+        LEFT JOIN advisory_raw r ON r.cve_id=c.id
+        WHERE c.id=?''', (cve_id,))
     if not data:
         raise ValueError('Advisory not found')
     parsed = _load_raw(data[0]['raw'])
@@ -1388,7 +2325,7 @@ def advisory_detail(cve_id: str) -> dict[str, Any]:
 
 
 def advisory_products(cve_id: str) -> list[dict[str, Any]]:
-    return rows('SELECT vendor,product FROM advisory_products WHERE cve_id=? ORDER BY vendor,product', (cve_id,))
+    return rows('SELECT vendor,product,source FROM advisory_products WHERE cve_id=? ORDER BY vendor,product', (cve_id,))
 
 
 def uncovered_by_cve(
@@ -1404,7 +2341,12 @@ def uncovered_by_cve(
     with database() as db:
         rules_list_active = _enabled(db) if active_rules is None else active_rules
         monitored_set = _monitored(db) if monitored is None else monitored
-        for row in db.execute(f'SELECT id, raw FROM cves WHERE id IN ({placeholders})', cve_ids):  # noqa: S608
+        v_aliases = _approved_vendor_aliases(db)
+        p_aliases = _approved_product_aliases(db)
+        for row in db.execute(
+                f'''SELECT c.id, r.raw FROM cves c
+                    LEFT JOIN advisory_raw r ON r.cve_id=c.id
+                    WHERE c.id IN ({placeholders})''', cve_ids):  # noqa: S608
             ident = row['id']
             doc = _load_raw(row['raw'])
             if not isinstance(doc, dict):
@@ -1413,10 +2355,15 @@ def uncovered_by_cve(
             uncovered = uncovered_products(doc, rules_list_active, monitored_set)
             if 'document' not in doc:
                 unmonitored_nvd = nvd_unmonitored_only(doc, monitored_set)
-                if (uncovered is None and not doc.get('configurations')) or (uncovered != [] and unmonitored_nvd is not None):
+                has_configs = bool(doc.get('configurations'))
+                csaf_handled = False
+                if (uncovered is None and not has_configs) or (uncovered != [] and unmonitored_nvd is not None):
                     documents = _linked_csaf_documents(db, ident)
-                    if documents:
+                    if documents and any(_csaf_affected_products(d) for d in documents):
                         uncovered = uncovered_csaf_documents(documents, rules_list_active, monitored_set)
+                        csaf_handled = True
+                if not has_configs and not csaf_handled and doc.get('affected'):
+                    uncovered = uncovered_nvd_affected(doc, rules_list_active, monitored_set, v_aliases, p_aliases)
             result[ident] = uncovered
     return result
 
@@ -1424,10 +2371,11 @@ def uncovered_by_cve(
 def csaf_details(cve_id: str) -> list[dict[str, Any]]:
     """Stored CSAF documents linked to an advisory, with display mappings for the detail view."""
     documents = []
-    for row in rows('''SELECT d.tracking_id,d.cve_ids,d.raw,d.status,d.title,d.publisher,d.initial_release,
+    for row in rows('''SELECT d.tracking_id,d.cve_ids,r.raw,d.status,d.title,d.publisher,d.initial_release,
             d.current_release,d.severity,d.url,d.synced_at
             FROM csaf_documents d
             JOIN csaf_document_cves l ON l.doc_id = d.id
+            LEFT JOIN csaf_document_raw r ON r.doc_id = d.id
             WHERE l.cve_id=? ORDER BY d.current_release DESC''', (cve_id,)):
         parsed = _load_raw(row['raw'])
         document = parsed if isinstance(parsed, dict) else {}
@@ -1458,11 +2406,11 @@ def csaf_impacts_by_cve(cve_ids: list[str]) -> dict[str, list[dict[str, str]]]:
     placeholders = ','.join('?' for _ in cve_ids)
     with database() as db:
         for row in db.execute(
-                f'''SELECT l.cve_id, d.tracking_id, d.publisher, d.raw
+                f'''SELECT l.cve_id, d.tracking_id, d.publisher, r.raw
                     FROM csaf_document_cves l
                     JOIN csaf_documents d ON d.id = l.doc_id
+                    JOIN csaf_document_raw r ON r.doc_id = d.id
                     WHERE l.cve_id IN ({placeholders})
-                      AND d.raw IS NOT NULL
                       AND (d.status IS NULL OR d.status != 'superseded')
                     ORDER BY d.current_release DESC''',  # noqa: S608
                 cve_ids):
@@ -1490,7 +2438,7 @@ def compact_database(drop_legacy: bool = False) -> tuple[int, int]:
     size_before = DB_PATH.stat().st_size if DB_PATH.exists() else 0
     with database() as db:
         db.execute("DELETE FROM triage WHERE notes='' AND completed_at IS NULL AND disposition IS NULL AND rule_ids IS NULL")
-    for table, pk, start_pk in (('cves', 'id', ''), ('csaf_documents', 'id', 0)):
+    for table, pk, start_pk in (('advisory_raw', 'cve_id', ''), ('csaf_document_raw', 'doc_id', 0)):
         last_pk: Any = start_pk
         while True:
             with database() as db:
@@ -1514,7 +2462,7 @@ def compact_database(drop_legacy: bool = False) -> tuple[int, int]:
         conn.execute('PRAGMA busy_timeout = 60000')
         conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
         conn.execute('VACUUM')
-        conn.execute('PRAGMA optimize')
+        conn.execute('PRAGMA optimize=0x10002')
     finally:
         conn.close()
     _restrict_file(DB_PATH)
@@ -1608,6 +2556,21 @@ def main():
     note.add_argument('notes')
     compact = sub.add_parser('compact')
     compact.add_argument('--drop-legacy', action='store_true', help='Drop unused legacy cpes/findings/statuses tables')
+    enrich_cmd = sub.add_parser('enrich')
+    enrich_cmd.add_argument('--full', action='store_true', help='Re-run full CNA affectedData backfill from scratch')
+    valias_list = sub.add_parser('vendor-aliases')
+    valias_list.add_argument('--vendor', default='')
+    valias_list.add_argument('--status', choices=['approved', 'suggested', 'rejected'], default='')
+    valias_add = sub.add_parser('add-vendor-alias')
+    valias_add.add_argument('alias')
+    valias_add.add_argument('canonical_vendor')
+    valias_add.add_argument('--reason', default='')
+    valias_approve = sub.add_parser('approve-vendor-alias')
+    valias_approve.add_argument('alias')
+    valias_reject = sub.add_parser('reject-vendor-alias')
+    valias_reject.add_argument('alias')
+    valias_del = sub.add_parser('remove-vendor-alias')
+    valias_del.add_argument('alias')
     sub.add_parser('csaf-providers')
     provider = sub.add_parser('add-csaf-provider')
     provider.add_argument('base_url')
@@ -1631,7 +2594,7 @@ def main():
     if args.db:
         DB_PATH = Path(args.db)
     initialize()
-    if args.command in ('serve', 'sync'):
+    if args.command in ('serve', 'sync', 'enrich'):
         log_path = Path(str(DB_PATH) + '.log')
         handler = RotatingFileHandler(log_path, maxBytes=10 * 1024 * 1024, backupCount=5)
         _restrict_file(log_path)
@@ -1671,7 +2634,7 @@ def main():
     elif args.command == 'add-rule':
         print(add_rule(args.kind, args.vendor, args.product, args.branch, args.minimum_version, args.reason, args.name))
     elif args.command == 'edit-rule':
-        existing = next((r for r in rules_list() if r['id'] == args.id), None)
+        existing = next((r for r in rules_list(include_stats=False) if r['id'] == args.id), None)
         if not existing:
             raise ValueError('Rule not found')
         default_kind = 'older' if existing['kind'] == 'exclude' and existing['minimum_version'] else existing['kind']
@@ -1700,6 +2663,23 @@ def main():
     elif args.command == 'compact':
         before, after = compact_database(drop_legacy=args.drop_legacy)
         print(f'Compacted {DB_PATH}: {before / 1e6:.1f} MB -> {after / 1e6:.1f} MB')
+    elif args.command == 'enrich':
+        summary = enrich_advisories(full=args.full)
+        print(json.dumps(summary, indent=2))
+    elif args.command == 'vendor-aliases':
+        print(json.dumps(vendor_aliases(args.vendor, args.status), indent=2))
+    elif args.command == 'add-vendor-alias':
+        reindexed = add_vendor_alias(args.alias, args.canonical_vendor, args.reason)
+        print(json.dumps({'ok': True, 'reindexed': reindexed}))
+    elif args.command == 'approve-vendor-alias':
+        reindexed = set_vendor_alias_status(args.alias, 'approved')
+        print(json.dumps({'ok': True, 'reindexed': reindexed}))
+    elif args.command == 'reject-vendor-alias':
+        reindexed = set_vendor_alias_status(args.alias, 'rejected')
+        print(json.dumps({'ok': True, 'reindexed': reindexed}))
+    elif args.command == 'remove-vendor-alias':
+        reindexed = delete_vendor_alias(args.alias)
+        print(json.dumps({'ok': True, 'reindexed': reindexed}))
     elif args.command == 'csaf-providers':
         print(json.dumps(csaf_providers(), indent=2))
     elif args.command == 'add-csaf-provider':

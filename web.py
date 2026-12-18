@@ -17,8 +17,10 @@ import rules as rules_engine
 
 log = logging.getLogger(__name__)
 sync_state = 'Waiting for sync'
+enrich_state = ''
 _sync_task: asyncio.Task[None] | None = None
 _sync_worker_task: asyncio.Task[None] | None = None
+_enrich_task: asyncio.Task[None] | None = None
 _force_resync_pending = False
 sync_generation = 0
 _LOCAL_HOSTS = {'127.0.0.1', 'localhost', '::1'}
@@ -88,6 +90,23 @@ class CsafProvider(BaseModel):
     poll_interval: int = 21600
 
 
+class VendorAliasCreate(BaseModel):
+    alias: str
+    canonical_vendor: str
+    reason: str = ''
+
+
+class ProductAliasCreate(BaseModel):
+    vendor: str
+    alias_product: str
+    canonical_product: str
+    reason: str = ''
+
+
+class AliasStatusUpdate(BaseModel):
+    status: str
+
+
 def apply(fn, *args):
     try:
         return fn(*args)
@@ -144,6 +163,52 @@ def api_add_coverage(data: Coverage):
 def api_remove_coverage(vendor: str):
     apply(store.remove_coverage, vendor)
     return {'ok': True}
+
+
+@app.get('/api/vendor-aliases')
+def api_vendor_aliases(vendor: str = '', status: str = ''):
+    return apply(store.vendor_aliases, vendor, status)
+
+
+@app.post('/api/vendor-aliases', status_code=201)
+def api_add_vendor_alias(data: VendorAliasCreate):
+    reindexed = apply(store.add_vendor_alias, data.alias, data.canonical_vendor, data.reason)
+    return {'ok': True, 'reindexed': reindexed}
+
+
+@app.put('/api/vendor-aliases/{alias:path}/status')
+def api_vendor_alias_status(alias: str, data: AliasStatusUpdate):
+    reindexed = apply(store.set_vendor_alias_status, alias, data.status)
+    return {'ok': True, 'reindexed': reindexed}
+
+
+@app.delete('/api/vendor-aliases/{alias:path}')
+def api_delete_vendor_alias(alias: str):
+    reindexed = apply(store.delete_vendor_alias, alias)
+    return {'ok': True, 'reindexed': reindexed}
+
+
+@app.get('/api/product-aliases')
+def api_product_aliases(vendor: str = '', status: str = ''):
+    return apply(store.product_aliases, vendor, status)
+
+
+@app.post('/api/product-aliases', status_code=201)
+def api_add_product_alias(data: ProductAliasCreate):
+    reindexed = apply(store.add_product_alias, data.vendor, data.alias_product, data.canonical_product, data.reason)
+    return {'ok': True, 'reindexed': reindexed}
+
+
+@app.put('/api/product-aliases/{vendor}/{alias_product:path}/status')
+def api_product_alias_status(vendor: str, alias_product: str, data: AliasStatusUpdate):
+    reindexed = apply(store.set_product_alias_status, vendor, alias_product, data.status)
+    return {'ok': True, 'reindexed': reindexed}
+
+
+@app.delete('/api/product-aliases/{vendor}/{alias_product:path}')
+def api_delete_product_alias(vendor: str, alias_product: str):
+    reindexed = apply(store.delete_product_alias, vendor, alias_product)
+    return {'ok': True, 'reindexed': reindexed}
 
 
 @app.get('/api/rules')
@@ -259,11 +324,39 @@ async def run_sync(force: bool = False) -> None:
                 sync_state = f'Sync failed: {exc}'
                 log.exception('Advisory sync failed')
             sync_generation += 1
+            await run_enrich(full=False)
             if not _force_resync_pending:
                 break
             run_force = True
 
     _sync_task = asyncio.create_task(work(force))
+
+
+async def run_enrich(full: bool = False) -> None:
+    global enrich_state, _enrich_task
+    if _enrich_task and not _enrich_task.done():
+        return
+
+    def progress(stage: str, processed: int, total: int) -> None:
+        global enrich_state
+        label = 'Learning aliases' if stage == 'learning' else 'Enriching CNA products'
+        enrich_state = f'{label} · {processed:,}/{total:,}'
+
+    async def work() -> None:
+        global enrich_state, sync_generation
+        enrich_state = 'Enriching advisories…'
+        try:
+            summary = await asyncio.to_thread(store.enrich_advisories, progress, full=full)
+            enrich_state = (
+                f"Enriched {summary['enriched_cves']:,} advisories · "
+                f"{summary['learned_vendors']:,} vendor / {summary['learned_products']:,} product aliases"
+            )
+        except Exception as exc:
+            enrich_state = f'Enrichment failed: {exc}'
+            log.exception('Background enrichment failed')
+        sync_generation += 1
+
+    _enrich_task = asyncio.create_task(work())
 
 
 async def sync_worker():
@@ -282,19 +375,32 @@ async def api_sync():
 
 @app.get('/api/sync')
 def api_sync_status():
-    return {'state': sync_state}
+    return {'state': sync_state, 'enrich_state': enrich_state}
+
+
+@app.post('/api/enrich')
+async def api_enrich(full: bool = False):
+    await run_enrich(full=full)
+    return {'ok': True, 'state': enrich_state}
+
+
+@app.get('/api/enrich')
+def api_enrich_status():
+    return {'state': enrich_state, 'needed': store.enrichment_needed()}
 
 
 @app.on_startup
 async def startup():
     global _sync_worker_task
     store.initialize()
+    if store.enrichment_needed():
+        await run_enrich(full=False)
     _sync_worker_task = asyncio.create_task(sync_worker())
 
 
 @app.on_shutdown
 async def shutdown():
-    for task in (_sync_worker_task, _sync_task):
+    for task in (_sync_worker_task, _sync_task, _enrich_task):
         if task and not task.done():
             task.cancel()
 
@@ -378,7 +484,7 @@ def rule_short_label(rule: dict[str, Any]) -> str:
         return f"{base} (Deployed {rule.get('minimum_version')})"
     if rule['kind'] == 'baseline':
         return f"{base} (≥ {rule.get('minimum_version')})"
-    if rule.get('minimum_version'):
+    if rule['kind'] == 'older' or rule.get('minimum_version'):
         return f"{base} (< {rule.get('minimum_version')} retired)"
     return f'{base} (Not deployed)'
 
@@ -393,9 +499,9 @@ def rule_summary(rule: dict[str, Any]) -> str:
     if rule['kind'] == 'deployed':
         tail = f" · {rule['reason']}" if (rule.get('reason') or '').strip() else ''
         return f"{prefix}Deployed version(s) {rule['minimum_version']} · {target}{tail}"
+    if rule['kind'] == 'older' or (rule['kind'] == 'exclude' and rule.get('minimum_version')):
+        return f"{prefix}Versions below {rule['minimum_version']} not deployed · {target} · {rule['reason']}"
     if rule['kind'] == 'exclude':
-        if rule.get('minimum_version'):
-            return f"{prefix}Versions below {rule['minimum_version']} not deployed · {target} · {rule['reason']}"
         return f"{prefix}Product not deployed · {target} · {rule['reason']}"
     return f"{prefix}Minimum deployed version · {target} · branch {rule['branch']} · ≥ {rule['minimum_version']}"
 
@@ -437,7 +543,7 @@ def show_nvd_detail(cve_id):
         desc = weakness.get('description') or []
         ui.label('CWE: ' + ', '.join(d.get('value', '') for d in desc if isinstance(d, dict) and d.get('lang') == 'en')).classes('text-sm')
     ui.label('Affected configurations').classes('font-semibold mt-2')
-    active_rules = [rule for rule in store.rules_list() if rule.get('enabled')]
+    active_rules = [rule for rule in store.rules_list(include_stats=False) if rule.get('enabled')]
     monitored_vendors = {v['vendor'].casefold() for v in store.coverage()}
 
     def show_node(node, depth=0, negated=False):
@@ -469,6 +575,32 @@ def show_nvd_detail(cve_id):
             show_node(node)
     if not configurations:
         ui.label('No affected CPE configuration supplied by NVD.').classes('text-sm')
+    if cve.get('affected'):
+        v_aliases, p_aliases = store.approved_alias_maps()
+        cna_entries = rules_engine.nvd_affected_entries(cve, v_aliases, p_aliases)
+        ui.label('CNA affected products (CVE 5.0)').classes('font-semibold mt-2')
+        if not cna_entries:
+            ui.label('CNA affected data declares no affected products.').classes('text-sm text-gray-600')
+        else:
+            for entry in cna_entries[:50]:
+                vendor_name = entry.get('vendor') or '—'
+                product_name = entry.get('product') or '—'
+                raw_label = f"{entry.get('raw_vendor') or '—'} / {entry.get('raw_product') or '—'}"
+                canon_label = f'{vendor_name} / {product_name}'
+                mapped_note = f' (CNA: {raw_label})' if raw_label.casefold() != canon_label.casefold() else ''
+                src_tag = 'CPE' if entry.get('source') == 'nvd_affected_cpe' else 'CNA'
+                text = f"[{src_tag}] {canon_label}{mapped_note} · {entry.get('range_text') or 'unspecified versions'}"
+                if entry.get('cna_source'):
+                    text += f" · source: {entry['cna_source']}"
+                status, rule_id = rules_engine.nvd_affected_entry_status(entry, active_rules, monitored_vendors)
+                if status == 'covered' and not configurations:
+                    ui.label(f'{text} · covered by rule #{rule_id}').classes('font-mono text-xs break-all line-through text-gray-400')
+                elif status == 'unmonitored' and not configurations:
+                    ui.label(f'{text} · unmonitored vendor').classes('font-mono text-xs break-all text-gray-400')
+                else:
+                    ui.label(text).classes('font-mono text-xs break-all')
+            if len(cna_entries) > 50:
+                ui.label(f'+{len(cna_entries) - 50} more CNA affected entries').classes('text-xs text-gray-500')
     references = cve.get('references') or []
     if references:
         ui.label('References').classes('font-semibold mt-2')
@@ -565,7 +697,9 @@ def index():
     with ui.row().classes('w-full max-w-5xl mx-auto items-center justify-between gap-3 flex-wrap px-2'):
         ui.html('<h1 class="text-2xl font-bold">Advisory inbox</h1>')
         with ui.row().classes('items-center gap-2'):
-            ui.label().bind_text_from(globals(), 'sync_state').classes('text-xs text-gray-600')
+            with ui.column().classes('items-end gap-0'):
+                ui.label().bind_text_from(globals(), 'sync_state').classes('text-xs text-gray-600')
+                ui.label().bind_text_from(globals(), 'enrich_state').classes('text-xs text-blue-700')
             ui.button('Sync now', on_click=lambda: asyncio.create_task(sync_and_refresh())).props('flat dense')
     with ui.tabs().classes('w-full max-w-5xl mx-auto') as tabs:
         inbox_tab = ui.tab('Inbox')
@@ -577,7 +711,7 @@ def index():
     with ui.tab_panels(tabs, value=inbox_tab).classes('w-full max-w-5xl mx-auto'):
         with ui.tab_panel(coverage_tab):
             ui.label('Monitored vendors').classes('text-lg font-semibold')
-            ui.label('These vendors focus the default Inbox. Monitoring never dismisses advisories.').classes('text-sm text-gray-600')
+            ui.label('These vendors focus the default Inbox. Monitoring never dismisses advisories. Vendor aliases map alternate CNA vendor names onto a canonical monitored vendor.').classes('text-sm text-gray-600')
             with ui.row().classes('items-end gap-2 flex-wrap'):
                 vendor_input = ui.input('NVD vendor').props('placeholder="e.g. cisco"').classes('w-64')
                 def add_vendor():
@@ -585,17 +719,62 @@ def index():
                         vendor_input.value = ''
                 vendor_input.on('keydown.enter', lambda: add_vendor())
                 ui.button('Monitor vendor', on_click=add_vendor)
+                ui.button('Run enrichment', on_click=lambda: asyncio.create_task(enrich_and_refresh())).props('outline dense').tooltip('Learn aliases from analyzed CVEs, backfill CNA products, and refresh alias suggestions')
 
             @ui.refreshable
             def show_coverage():
                 vendors = store.coverage()
+                all_aliases = store.vendor_aliases()
+                approved_by_vendor: dict[str, list[dict[str, Any]]] = {}
+                suggested_by_vendor: dict[str, list[dict[str, Any]]] = {}
+                for row in all_aliases:
+                    key = row['canonical_vendor'].casefold()
+                    if row['status'] == 'approved':
+                        approved_by_vendor.setdefault(key, []).append(row)
+                    elif row['status'] == 'suggested':
+                        suggested_by_vendor.setdefault(key, []).append(row)
                 if not vendors:
                     ui.label('No vendors monitored yet. Add one above, or use All advisories in the Inbox.').classes('text-sm text-gray-600')
                 for item in vendors:
                     vendor = item['vendor']
-                    with ui.row().classes('w-full items-center gap-3 border-b py-2'):
-                        ui.label(vendor.replace('_', ' ')).classes('flex-1 font-medium')
-                        ui.button('Remove', on_click=lambda _, v=vendor: change(lambda: store.remove_coverage(v), refresh_coverage_views)).props('flat dense color=negative')
+                    vkey = vendor.casefold()
+                    active_aliases = approved_by_vendor.get(vkey, [])
+                    suggestions = suggested_by_vendor.get(vkey, [])
+                    with ui.column().classes('w-full border-b py-3 gap-2'):
+                        with ui.row().classes('w-full items-center gap-3'):
+                            ui.label(vendor.replace('_', ' ')).classes('font-medium text-base')
+                            ui.label(f'({vendor})').classes('font-mono text-xs text-gray-500')
+                            ui.space()
+                            ui.button('Remove', on_click=lambda _, v=vendor: change(lambda: store.remove_coverage(v), refresh_coverage_views)).props('flat dense color=negative')
+                        if active_aliases:
+                            with ui.row().classes('w-full items-center gap-1.5 flex-wrap'):
+                                ui.label('Aliases:').classes('text-xs font-medium text-gray-600')
+                                for al in active_aliases[:20]:
+                                    cnt = al.get('cve_count') or 0
+                                    badge_text = f"{al['alias']} ({al['origin']}" + (f', {cnt:,} CNA CVEs)' if cnt else ')')
+                                    with ui.row().classes('items-center gap-0.5 bg-gray-100 rounded px-2 py-0.5'):
+                                        ui.label(badge_text).classes('text-xs text-gray-800')
+                                        ui.button('×', on_click=lambda _, a=al['alias']: change(lambda: store.delete_vendor_alias(a), refresh_coverage_views)).props('flat dense size=xs').tooltip('Remove alias')
+                                if len(active_aliases) > 20:
+                                    ui.label(f'+{len(active_aliases) - 20} more').classes('text-xs text-gray-500')
+                        with ui.row().classes('items-center gap-2 flex-wrap'):
+                            alias_input = ui.input(placeholder=f'Add CNA alias for {vendor}…').props('dense').classes('w-64')
+                            def add_alias(v=vendor, inp=alias_input):
+                                if change(lambda: store.add_vendor_alias(inp.value or '', v), refresh_coverage_views):
+                                    inp.value = ''
+                            alias_input.on('keydown.enter', lambda _, v=vendor, inp=alias_input: add_alias(v, inp))
+                            ui.button('Add alias', on_click=lambda _, v=vendor, inp=alias_input: add_alias(v, inp)).props('outline dense size=sm')
+                        if suggestions:
+                            with ui.column().classes('w-full bg-amber-50 border border-amber-200 rounded p-2 gap-1'):
+                                ui.label(f"Suggested aliases ({len(suggestions)})").classes('text-xs font-semibold text-amber-900')
+                                for sug in suggestions[:10]:
+                                    cnt = sug.get('cve_count') or sug.get('evidence_count') or 0
+                                    conf = int(round((sug.get('confidence') or 0) * 100))
+                                    desc = f"{sug['alias']} → {vendor} · {sug.get('reason') or sug['origin']} ({conf}% · {cnt:,} CNA {'CVE' if cnt == 1 else 'CVEs'})"
+                                    with ui.row().classes('w-full items-center gap-2 flex-wrap'):
+                                        ui.label(desc).classes('text-xs text-amber-950 flex-1')
+                                        ui.button('Approve', on_click=lambda _, a=sug['alias']: change(lambda: store.set_vendor_alias_status(a, 'approved'), refresh_coverage_views)).props('outline dense size=sm color=positive')
+                                        ui.button('Dismiss', on_click=lambda _, a=sug['alias']: change(lambda: store.set_vendor_alias_status(a, 'rejected'), refresh_coverage_views)).props('flat dense size=sm color=negative')
             show_coverage()
 
         def open_rule_dialog(
@@ -724,7 +903,7 @@ def index():
                         or (prod_status.value == 'covered' and bool(item['matching_rules']))
                     )
                 ]
-                vendor_rules = [r for r in store.rules_list() if r['vendor'].casefold() == vname.casefold()]
+                vendor_rules = [r for r in store.rules_list(include_stats=False) if r['vendor'].casefold() == vname.casefold()]
                 def select_visible() -> None:
                     selected_products.update(i['product'] for i in filtered)
                     show_products.refresh()
@@ -905,7 +1084,7 @@ def index():
 
             def product_rule(cve_id):
                 all_pairs = store.advisory_products(cve_id)
-                all_rules = store.rules_list()
+                all_rules = store.rules_list(include_stats=False)
                 pairs = available_rule_products(all_pairs, all_rules)
                 if not pairs:
                     ui.notify('All mapped products for this advisory are already marked as not deployed.', type='info')
@@ -1017,7 +1196,7 @@ def index():
                 query = dict(search=search.value or '', vendor=vendor.value or '', product=product.value or '', severity=severity.value or '', source=source.value or '', state=state_filter, scope=scope.value, limit=50, offset=page['offset'])
                 total = store.advisory_count(**{k: query[k] for k in ('search', 'vendor', 'product', 'severity', 'state', 'scope', 'source')})
                 items = store.advisories(**query)
-                all_rules = store.rules_list() if items else []
+                all_rules = store.rules_list(include_stats=False) if items else []
                 rules = {rule['id']: rule for rule in all_rules}
                 monitored = store.coverage()
                 monitored_set = {v['vendor'].casefold() for v in monitored}
@@ -1148,8 +1327,14 @@ def index():
         inbox_refresh()
         archive_refresh()
         completed_refresh()
+        show_coverage.refresh()
         show_products.refresh()
         show_providers.refresh()
+    async def enrich_and_refresh():
+        await run_enrich(full=False)
+        if _enrich_task:
+            await _enrich_task
+        refresh_coverage_views()
     last_generation = sync_generation
     def refresh_after_background_sync():
         nonlocal last_generation
@@ -1158,6 +1343,7 @@ def index():
             inbox_refresh()
             archive_refresh()
             completed_refresh()
+            show_coverage.refresh()
             show_products.refresh()
             show_providers.refresh()
     ui.timer(5, refresh_after_background_sync)

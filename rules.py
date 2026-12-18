@@ -10,9 +10,24 @@ _HYPHEN_VERSION = re.compile(r"([0-9]+\.[0-9]+(?:\.[0-9]+)*)-([A-Za-z0-9._+~-]+)
 _SUFFIX_LEAD_VERSION = re.compile(r"[vV]?([0-9]+(?:\.[0-9]+)*)")
 _VERS_URI = re.compile(r"vers:[A-Za-z][A-Za-z0-9+.-]*/(.+)\Z")
 _VERS_CONSTRAINT = re.compile(r"(>=|<=|>|<|=|!=)?(.+)\Z")
+_SLUG_NON_IDENT = re.compile(r"[^a-z0-9._-]+")
+_LEADING_V = re.compile(r"[vV]([0-9].*)\Z")
 _MAX_DEPTH = 64
-_VALID_KINDS = ('exclude', 'baseline', 'deployed')
+_VALID_KINDS = ('exclude', 'baseline', 'older', 'deployed')
+_MAX_REASON_RANGES = 3
+_PLACEHOLDER_NAMES = frozenset({'', 'n/a', 'na', 'unknown', 'unspecified', 'none', '-', '*'})
+_UNBOUNDED_LOWER_VERSIONS = frozenset({'', '0', '0.0', '0.0.0', '*', 'unspecified', 'n/a', 'na', 'all', 'all versions', 'none', '-'})
 _Bounds = tuple[tuple[int, ...] | None, bool, tuple[int, ...] | None, bool]
+
+
+def slugify_identifier(value: str | None) -> str:
+    """Normalize a free-form CNA vendor/product string into a CPE-style lowercase slug."""
+    if not isinstance(value, str):
+        return ''
+    cleaned = _SLUG_NON_IDENT.sub('_', value.strip().casefold()).strip('_')
+    while '__' in cleaned:
+        cleaned = cleaned.replace('__', '_')
+    return cleaned if any(ch.isalnum() for ch in cleaned) else ''
 
 
 def product_patterns(product_spec: str | list[str] | None) -> list[str]:
@@ -332,6 +347,12 @@ def _affected_range(match, parts):
     return f'version {parts[5]}'
 
 
+def _format_ranges(ranges: list[str], limit: int = _MAX_REASON_RANGES) -> str:
+    shown = ranges[:limit]
+    extra = len(ranges) - len(shown)
+    return ', '.join(shown) + (f' (+{extra} more)' if extra else '')
+
+
 def _cover_match(match: dict[str, Any], parts: list[str], rules: list[dict[str, Any]]) -> tuple[dict[str, Any], int] | None:
     """Return the first enabled rule and numeric ID covering one vulnerable NVD match."""
     for rule in rules:
@@ -343,7 +364,7 @@ def _cover_match(match: dict[str, Any], parts: list[str], rules: list[dict[str, 
             continue
         if rule['kind'] == 'deployed' and not _deployed_covers(match, parts, rule):
             continue
-        if rule['kind'] == 'exclude' and rule.get('minimum_version') and not _older_covers(match, parts, rule):
+        if (rule['kind'] == 'older' or (rule['kind'] == 'exclude' and rule.get('minimum_version'))) and not _older_covers(match, parts, rule):
             continue
         try:
             rule_id = int(rule['id'])
@@ -392,7 +413,7 @@ def evaluate(
         return None
     monitored = {vendor.casefold() for vendor in monitored_vendors} if monitored_vendors else None
     applied: list[int] = []
-    explanations: list[str] = []
+    grouped: dict[tuple[int, str], tuple[dict[str, Any], list[str]]] = {}
     unmonitored: list[str] = []
     unmonitored_seen: set[str] = set()
     for match, parts in matches:
@@ -410,24 +431,30 @@ def evaluate(
         if rule_id not in applied:
             applied.append(rule_id)
         product = f"{parts[3]}/{parts[4]}"
+        bucket = grouped.setdefault((rule_id, product), (rule, []))[1]
+        range_text = _affected_range(match, parts)
+        if range_text not in bucket:
+            bucket.append(range_text)
+    if not applied:
+        return None
+    explanations: list[str] = []
+    for (rule_id, product), (rule, ranges) in grouped.items():
+        summary = _format_ranges(ranges)
         if rule['kind'] == 'baseline':
             text = (f"rule #{rule_id} baseline for {product}, branch {rule.get('branch')} "
-                    f"(minimum {rule.get('minimum_version')}), affected {_affected_range(match, parts)}")
+                    f"(minimum {rule.get('minimum_version')}), affected {summary}")
         elif rule['kind'] == 'deployed':
             text = (f"rule #{rule_id} deployed version(s) {rule.get('minimum_version')} for {product}, "
-                    f"affected {_affected_range(match, parts)}")
-        elif rule.get('minimum_version'):
+                    f"affected {summary}")
+        elif rule['kind'] == 'older' or rule.get('minimum_version'):
             text = (f"rule #{rule_id} versions below {rule['minimum_version']} not deployed for {product}, "
-                    f"affected {_affected_range(match, parts)}")
+                    f"affected {summary}")
         else:
-            text = f"rule #{rule_id} exclude for {product}, affected {_affected_range(match, parts)}"
+            text = f"rule #{rule_id} exclude for {product}, affected {summary}"
         reason = str(rule.get('reason') or '').strip()
         if reason:
             text += f': {reason}'
-        if text not in explanations:
-            explanations.append(text)
-    if not applied:
-        return None
+        explanations.append(text)
     if unmonitored:
         explanations.append(f"unmonitored vendor(s) not evaluated: {', '.join(unmonitored)}")
     return applied, '; '.join(explanations)
@@ -885,7 +912,7 @@ def _cover_csaf_entry(
             if bounds is not None and _bounds_below_baseline(bounds, branch, minimum):
                 return rule, rule_id, 'bounds'
             continue
-        if rule.get('minimum_version'):
+        if rule['kind'] == 'older' or rule.get('minimum_version'):
             if minimum is None:
                 continue
             if fixed is not None and _compare(fixed, minimum) <= 0:
@@ -948,7 +975,7 @@ def evaluate_csaf_documents(
         all_entries.extend(doc_entries)
     monitored = {vendor.casefold() for vendor in monitored_vendors} if monitored_vendors else None
     applied: list[int] = []
-    explanations: list[str] = []
+    grouped: dict[tuple[int, str, str], tuple[dict[str, Any], list[str]]] = {}
     unmonitored: list[str] = []
     unmonitored_seen: set[str] = set()
     for entry in all_entries:
@@ -967,38 +994,43 @@ def evaluate_csaf_documents(
         rule, rule_id, via = covered
         if rule_id not in applied:
             applied.append(rule_id)
-        version_text = '.'.join(map(str, fixed)) if fixed else ''
-        range_text = entry.get('range_text') or ''
+        prod_label = f'{vendor}/{product}'
+        bucket = grouped.setdefault((rule_id, prod_label, via), (rule, []))[1]
+        detail = (entry.get('range_text') or '') if via == 'bounds' else ('.'.join(map(str, fixed)) if fixed else '')
+        if detail and detail not in bucket:
+            bucket.append(detail)
+    if not applied:
+        return None
+    explanations: list[str] = []
+    for (rule_id, prod_label, via), (rule, details) in grouped.items():
+        summary = _format_ranges(details)
         if rule['kind'] == 'baseline':
             if via == 'bounds':
-                text = (f"rule #{rule_id} baseline for {vendor}/{product}, branch {rule.get('branch')} "
-                        f"(minimum {rule.get('minimum_version')}), CSAF affected {range_text}")
+                text = (f"rule #{rule_id} baseline for {prod_label}, branch {rule.get('branch')} "
+                        f"(minimum {rule.get('minimum_version')}), CSAF affected {summary}")
             else:
-                text = (f"rule #{rule_id} baseline for {vendor}/{product}, branch {rule.get('branch')} "
-                        f"(minimum {rule.get('minimum_version')}), CSAF fixed in {version_text} at or below the minimum")
+                text = (f"rule #{rule_id} baseline for {prod_label}, branch {rule.get('branch')} "
+                        f"(minimum {rule.get('minimum_version')}), CSAF fixed in {summary} at or below the minimum")
         elif rule['kind'] == 'deployed':
             if via == 'bounds':
-                text = (f"rule #{rule_id} deployed version(s) {rule.get('minimum_version')} for {vendor}/{product}, "
-                        f"CSAF affected {range_text}")
+                text = (f"rule #{rule_id} deployed version(s) {rule.get('minimum_version')} for {prod_label}, "
+                        f"CSAF affected {summary}")
             else:
-                text = (f"rule #{rule_id} deployed version(s) {rule.get('minimum_version')} for {vendor}/{product}, "
-                        f"CSAF fixed in {version_text} at or below deployed version(s)")
-        elif rule.get('minimum_version'):
+                text = (f"rule #{rule_id} deployed version(s) {rule.get('minimum_version')} for {prod_label}, "
+                        f"CSAF fixed in {summary} at or below deployed version(s)")
+        elif rule['kind'] == 'older' or rule.get('minimum_version'):
             if via == 'bounds':
-                text = (f"rule #{rule_id} versions below {rule.get('minimum_version')} not deployed for {vendor}/{product}, "
-                        f"CSAF affected {range_text}")
+                text = (f"rule #{rule_id} versions below {rule.get('minimum_version')} not deployed for {prod_label}, "
+                        f"CSAF affected {summary}")
             else:
-                text = (f"rule #{rule_id} versions below {rule.get('minimum_version')} not deployed for {vendor}/{product}, "
-                        f"CSAF fixed in {version_text} at or below the cutoff")
+                text = (f"rule #{rule_id} versions below {rule.get('minimum_version')} not deployed for {prod_label}, "
+                        f"CSAF fixed in {summary} at or below the cutoff")
         else:
-            text = f"rule #{rule_id} exclude for {vendor}/{product}, product not deployed"
+            text = f"rule #{rule_id} exclude for {prod_label}, product not deployed"
         reason = str(rule.get('reason') or '').strip()
         if reason:
             text += f': {reason}'
-        if text not in explanations:
-            explanations.append(text)
-    if not applied:
-        return None
+        explanations.append(text)
     for vendor in extra_unmonitored or ():
         key = vendor.casefold()
         if key not in unmonitored_seen:
@@ -1100,6 +1132,429 @@ def uncovered_products(
                 uncovered.append(label)
         elif status == 'unmonitored':
             label = f'{parts[3]}/{parts[4]}'
+            key = label.casefold()
+            if key not in unmonitored_seen:
+                unmonitored_seen.add(key)
+                unmonitored_labels.append(label)
+    if uncovered:
+        return uncovered
+    return [] if any_covered else unmonitored_labels
+
+
+def _strip_leading_v(value: Any) -> Any:
+    if isinstance(value, str):
+        hit = _LEADING_V.fullmatch(value.strip())
+        if hit:
+            return hit.group(1)
+    return value
+
+
+def _affected_version_bounds(ver: dict[str, Any]) -> tuple[_Bounds | None, str]:
+    """Parse one CVE 5.0 affected version object into conservative (_Bounds | None, range_text)."""
+    raw_start = str(ver.get('version') or '').strip()
+    raw_lt = str(ver.get('lessThan') or '').strip()
+    raw_lte = str(ver.get('lessThanOrEqual') or '').strip()
+    vtype = str(ver.get('versionType') or '').strip().casefold()
+
+    if raw_lt and raw_lte:
+        return None, f'{raw_start} (<{raw_lt} / ≤{raw_lte})'
+    if raw_lt or raw_lte:
+        raw_end = raw_lt or raw_lte
+        end_exc = bool(raw_lt)
+        start_unbounded = raw_start.casefold() in _UNBOUNDED_LOWER_VERSIONS
+        op = '<' if end_exc else '≤'
+        range_text = f'{op}{raw_end}' if start_unbounded else f'≥{raw_start} through {op}{raw_end}'
+    else:
+        range_text = f'version {raw_start}' if raw_start else 'unspecified versions'
+
+    if vtype == 'git' or 'commit' in vtype:
+        return None, range_text
+
+    changes = ver.get('changes')
+    if changes is not None:
+        if not isinstance(changes, list):
+            return None, range_text
+        for change in changes:
+            if not isinstance(change, dict) or str(change.get('status') or '').casefold() != 'unaffected':
+                # Any change entry that re-introduces 'affected' or 'unknown' fails closed;
+                # strictly 'unaffected' transitions only narrow the affected set, so ignoring
+                # them is conservative (widens the range).
+                return None, range_text
+
+    if raw_lt or raw_lte:
+        raw_end = raw_lt or raw_lte
+        end_exc = bool(raw_lt)
+        start_unbounded = raw_start.casefold() in _UNBOUNDED_LOWER_VERSIONS
+        if start_unbounded:
+            lower: tuple[int, ...] | None = None
+            lower_exc = False
+            lower_raw: tuple[int, ...] | None = None
+        else:
+            lower, lower_exc, lower_raw = _advisory_lower(_strip_leading_v(raw_start), False)
+            if lower is None:
+                return None, range_text
+        upper, upper_exc, upper_raw = _advisory_upper(_strip_leading_v(raw_end), end_exc)
+        if upper is None:
+            return None, range_text
+        if lower is not None:
+            cmp_bounds = _compare(lower, upper)
+            if cmp_bounds > 0 or (cmp_bounds == 0 and (lower_exc or upper_exc)):
+                return None, range_text
+            if lower_raw is not None and upper_raw is not None and _compare(lower_raw, upper_raw) > 0:
+                return None, range_text
+        return (lower, lower_exc, upper, upper_exc), range_text
+
+    if not raw_start or raw_start.casefold() in _UNBOUNDED_LOWER_VERSIONS:
+        return None, range_text
+    stripped = _strip_leading_v(raw_start)
+    exact = _advisory_version(stripped)
+    if exact is not None:
+        return (exact, False, exact, False), range_text
+    hyphen = _hyphen_bounds(stripped)
+    if hyphen is not None:
+        lo, hi, _ = hyphen
+        return (lo, False, hi, True), range_text
+    return None, range_text
+
+
+def _resolve_affected_identities(
+    item: dict[str, Any],
+    vendor_aliases: dict[str, str] | None = None,
+    product_aliases: dict[tuple[str, str], str] | None = None,
+) -> list[tuple[str, str, str, str, str]]:
+    """Resolve (canonical_vendor, canonical_product, source, raw_vendor, raw_product) tuples for one affectedData item."""
+    v_map = vendor_aliases or {}
+    p_map = product_aliases or {}
+
+    def canon_vendor(raw: str) -> str:
+        key = raw.strip().casefold()
+        if key in v_map:
+            return v_map[key]
+        slug = slugify_identifier(raw)
+        if slug and slug in v_map:
+            return v_map[slug]
+        return slug
+
+    def canon_product(vendor_name: str, raw: str) -> str:
+        vkey = vendor_name.casefold()
+        pkey = raw.strip().casefold()
+        if (vkey, pkey) in p_map:
+            return p_map[(vkey, pkey)]
+        slug = slugify_identifier(raw)
+        if slug and (vkey, slug) in p_map:
+            return p_map[(vkey, slug)]
+        return slug
+
+    raw_vendor = str(item.get('vendor') or '').strip()
+    raw_product = str(item.get('product') or '').strip()
+
+    # 1. Embedded CPEs (2.3 or 2.2) provide authoritative vendor/product identity.
+    cpe_results: list[tuple[str, str, str, str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    raw_cpes = item.get('cpes')
+    if isinstance(raw_cpes, list):
+        for cpe in raw_cpes:
+            vp = _csaf_vendor_product(cpe)
+            if not vp:
+                continue
+            cv = canon_vendor(vp[0]) or vp[0].casefold()
+            cp = canon_product(cv, vp[1]) or vp[1].casefold()
+            pair_key = (cv.casefold(), cp.casefold())
+            if pair_key not in seen:
+                seen.add(pair_key)
+                cpe_results.append((cv, cp, 'nvd_affected_cpe', raw_vendor or vp[0], raw_product or vp[1]))
+    if cpe_results:
+        return cpe_results
+
+    # 2. Free-form CNA vendor + product strings (skipping placeholders).
+    if raw_vendor.casefold() not in _PLACEHOLDER_NAMES and raw_product.casefold() not in _PLACEHOLDER_NAMES:
+        cv = canon_vendor(raw_vendor)
+        cp = canon_product(cv, raw_product) if cv else ''
+        if cv and cp:
+            return [(cv, cp, 'nvd_affected', raw_vendor, raw_product)]
+
+    # 3. Package URL fallback (namespace/name).
+    purl_vp = _purl_namespace_name(item.get('packageURL'))
+    if purl_vp:
+        cv = canon_vendor(purl_vp[0])
+        cp = canon_product(cv, purl_vp[1]) if cv else ''
+        if cv and cp:
+            return [(cv, cp, 'nvd_affected', raw_vendor or purl_vp[0], raw_product or purl_vp[1])]
+
+    return []
+
+
+def _is_affected_item(item: dict[str, Any]) -> bool:
+    """Return False when a CVE 5.0 affectedData item explicitly states only unaffected status."""
+    default_status = str(item.get('defaultStatus') or '').strip().casefold()
+    versions = item.get('versions')
+    if isinstance(versions, list) and versions:
+        statuses = {
+            str(v.get('status') or '').strip().casefold()
+            for v in versions
+            if isinstance(v, dict)
+        }
+        if 'affected' in statuses or 'unknown' in statuses or '' in statuses:
+            return True
+        # All listed versions are 'unaffected'; item is affected only if defaultStatus is 'affected'.
+        return default_status == 'affected'
+    return default_status != 'unaffected'
+
+
+def nvd_affected_entries(
+    cve: dict[str, Any],
+    vendor_aliases: dict[str, str] | None = None,
+    product_aliases: dict[tuple[str, str], str] | None = None,
+) -> list[dict[str, Any]]:
+    """Extract potentially affected entries from NVD's CVE 5.0 `affected` array.
+
+    Returns a list of dicts with keys:
+      vendor, product, source, bounds, range_text, raw_vendor, raw_product, cna_source
+    Entries with vendor=None or product=None represent unidentified affected items and
+    cause conservative rule evaluation to stay in the Inbox.
+    """
+    affected_blocks = cve.get('affected')
+    if not isinstance(affected_blocks, list) or not affected_blocks:
+        return []
+    entries: list[dict[str, Any]] = []
+    for block in affected_blocks:
+        if not isinstance(block, dict):
+            continue
+        cna_source = str(block.get('source') or '').strip()
+        items = block.get('affectedData')
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict) or not _is_affected_item(item):
+                continue
+            identities = _resolve_affected_identities(item, vendor_aliases, product_aliases)
+            raw_vendor = str(item.get('vendor') or '').strip()
+            raw_product = str(item.get('product') or '').strip()
+            if not identities:
+                entries.append({
+                    'vendor': None,
+                    'product': None,
+                    'source': 'nvd_affected',
+                    'bounds': None,
+                    'range_text': 'unspecified versions',
+                    'raw_vendor': raw_vendor,
+                    'raw_product': raw_product,
+                    'cna_source': cna_source,
+                })
+                continue
+            default_status = str(item.get('defaultStatus') or '').strip().casefold()
+            versions = item.get('versions')
+            version_bounds: list[tuple[_Bounds | None, str]] = []
+            if isinstance(versions, list) and versions:
+                affected_vers = [v for v in versions if isinstance(v, dict) and str(v.get('status') or '').strip().casefold() == 'affected']
+                unaffected_vers = [v for v in versions if isinstance(v, dict) and str(v.get('status') or '').strip().casefold() == 'unaffected']
+                other_vers = [
+                    v for v in versions
+                    if not isinstance(v, dict) or str(v.get('status') or '').strip().casefold() not in ('affected', 'unaffected')
+                ]
+                if affected_vers:
+                    for ver in affected_vers:
+                        version_bounds.append(_affected_version_bounds(ver))
+                    if other_vers or default_status == 'affected':
+                        version_bounds.append((None, 'unspecified versions'))
+                elif default_status == 'affected' and len(unaffected_vers) == 1 and not other_vers:
+                    # Single unambiguous unaffected cutoff: version=U, lessThan='*' => affected < U.
+                    u_ver = unaffected_vers[0]
+                    raw_u = str(u_ver.get('version') or '').strip()
+                    u_lt = str(u_ver.get('lessThan') or u_ver.get('lessThanOrEqual') or '').strip()
+                    u_vtype = str(u_ver.get('versionType') or '').strip().casefold()
+                    if u_lt == '*' and not u_ver.get('changes') and u_vtype != 'git' and 'commit' not in u_vtype:
+                        parsed_u = _advisory_version(_strip_leading_v(raw_u))
+                        if parsed_u is not None:
+                            version_bounds.append(((None, False, parsed_u, True), f'<{raw_u}'))
+                        else:
+                            version_bounds.append((None, 'unspecified versions'))
+                    else:
+                        version_bounds.append((None, 'unspecified versions'))
+                else:
+                    version_bounds.append((None, 'unspecified versions'))
+            else:
+                version_bounds.append((None, 'unspecified versions'))
+
+            for cv, cp, src, rv, rp in identities:
+                for bounds, range_text in version_bounds:
+                    entries.append({
+                        'vendor': cv,
+                        'product': cp,
+                        'source': src,
+                        'bounds': bounds,
+                        'range_text': range_text,
+                        'raw_vendor': rv,
+                        'raw_product': rp,
+                        'cna_source': cna_source,
+                    })
+    return entries
+
+
+def nvd_affected_products(
+    cve: dict[str, Any],
+    vendor_aliases: dict[str, str] | None = None,
+    product_aliases: dict[tuple[str, str], str] | None = None,
+) -> list[tuple[str, str, str]]:
+    """Return deduplicated (vendor, product, source) tuples from NVD's `affected` array."""
+    by_pair: dict[tuple[str, str], tuple[str, str, str]] = {}
+    for entry in nvd_affected_entries(cve, vendor_aliases, product_aliases):
+        vendor, product, src = entry['vendor'], entry['product'], entry['source']
+        if not vendor or not product:
+            continue
+        key = (vendor.casefold(), product.casefold())
+        existing = by_pair.get(key)
+        if existing is None or (existing[2] != 'nvd_affected_cpe' and src == 'nvd_affected_cpe'):
+            by_pair[key] = (vendor, product, src)
+    return sorted(by_pair.values(), key=lambda row: (row[0].casefold(), row[1].casefold()))
+
+
+def nvd_affected_raw_vendors(cve: dict[str, Any]) -> list[str]:
+    """Return distinct raw CNA vendor strings from affected items in an NVD CVE."""
+    affected_blocks = cve.get('affected')
+    if not isinstance(affected_blocks, list) or not affected_blocks:
+        return []
+    vendors: list[str] = []
+    seen: set[str] = set()
+    for block in affected_blocks:
+        if not isinstance(block, dict):
+            continue
+        items = block.get('affectedData')
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict) or not _is_affected_item(item):
+                continue
+            raw_vendor = str(item.get('vendor') or '').strip()
+            if raw_vendor and raw_vendor.casefold() not in _PLACEHOLDER_NAMES:
+                key = raw_vendor.casefold()
+                if key not in seen:
+                    seen.add(key)
+                    vendors.append(raw_vendor)
+            raw_cpes = item.get('cpes')
+            if isinstance(raw_cpes, list):
+                for cpe in raw_cpes:
+                    vp = _csaf_vendor_product(cpe)
+                    if vp:
+                        key = vp[0].casefold()
+                        if key not in seen:
+                            seen.add(key)
+                            vendors.append(vp[0])
+    return vendors
+
+
+def nvd_affected_entry_status(
+    entry: dict[str, Any],
+    rules: list[dict[str, Any]],
+    monitored_vendors: set[str] | None = None,
+) -> tuple[str, int | None]:
+    """Classify one NVD CNA affected entry as covered (with rule_id), unmonitored, or uncovered."""
+    vendor, product, bounds = entry.get('vendor'), entry.get('product'), entry.get('bounds')
+    if not vendor or not product:
+        return 'uncovered', None
+    covered = _cover_csaf_entry(vendor, product, None, bounds, rules)
+    if covered is not None:
+        return 'covered', covered[1]
+    monitored = {v.casefold() for v in monitored_vendors} if monitored_vendors else None
+    if monitored and vendor.casefold() not in monitored:
+        return 'unmonitored', None
+    return 'uncovered', None
+
+
+def evaluate_nvd_affected(
+    cve: dict[str, Any],
+    rules: list[dict[str, Any]],
+    monitored_vendors: set[str] | None = None,
+    vendor_aliases: dict[str, str] | None = None,
+    product_aliases: dict[tuple[str, str], str] | None = None,
+) -> tuple[list[int], str] | None:
+    """Return rule ids and reasons only when every relevant NVD CNA affected entry is safely excluded."""
+    entries = nvd_affected_entries(cve, vendor_aliases, product_aliases)
+    if not entries:
+        return None
+    monitored = {vendor.casefold() for vendor in monitored_vendors} if monitored_vendors else None
+    applied: list[int] = []
+    grouped: dict[tuple[int, str], tuple[dict[str, Any], list[str]]] = {}
+    unmonitored: list[str] = []
+    unmonitored_seen: set[str] = set()
+    for entry in entries:
+        vendor, product, bounds = entry['vendor'], entry['product'], entry['bounds']
+        if not vendor or not product:
+            return None
+        covered = _cover_csaf_entry(vendor, product, None, bounds, rules)
+        if covered is None:
+            if monitored and vendor.casefold() not in monitored:
+                key = vendor.casefold()
+                if key not in unmonitored_seen:
+                    unmonitored_seen.add(key)
+                    unmonitored.append(vendor)
+                continue
+            return None
+        rule, rule_id, _ = covered
+        if rule_id not in applied:
+            applied.append(rule_id)
+        label = f'{vendor}/{product}'
+        bucket = grouped.setdefault((rule_id, label), (rule, []))[1]
+        range_text = entry.get('range_text') or 'unspecified versions'
+        if range_text not in bucket:
+            bucket.append(range_text)
+    if not applied:
+        return None
+    explanations: list[str] = []
+    for (rule_id, label), (rule, ranges) in grouped.items():
+        summary = _format_ranges(ranges)
+        if rule['kind'] == 'baseline':
+            text = (f"rule #{rule_id} baseline for {label}, branch {rule.get('branch')} "
+                    f"(minimum {rule.get('minimum_version')}), NVD CNA affected {summary}")
+        elif rule['kind'] == 'deployed':
+            text = (f"rule #{rule_id} deployed version(s) {rule.get('minimum_version')} for {label}, "
+                    f"NVD CNA affected {summary}")
+        elif rule['kind'] == 'older' or rule.get('minimum_version'):
+            text = (f"rule #{rule_id} versions below {rule['minimum_version']} not deployed for {label}, "
+                    f"NVD CNA affected {summary}")
+        else:
+            text = f"rule #{rule_id} exclude for {label}, NVD CNA affected {summary}"
+        reason = str(rule.get('reason') or '').strip()
+        if reason:
+            text += f': {reason}'
+        explanations.append(text)
+    if unmonitored:
+        explanations.append(f"unmonitored vendor(s) not evaluated: {', '.join(unmonitored)}")
+    return applied, '; '.join(explanations)
+
+
+def uncovered_nvd_affected(
+    cve: dict[str, Any],
+    rules: list[dict[str, Any]],
+    monitored_vendors: set[str] | None = None,
+    vendor_aliases: dict[str, str] | None = None,
+    product_aliases: dict[tuple[str, str], str] | None = None,
+) -> list[str] | None:
+    """Return deduplicated vendor/product strings from NVD CNA affected data blocking auto-filing."""
+    entries = nvd_affected_entries(cve, vendor_aliases, product_aliases)
+    if not entries:
+        return None
+    monitored = {vendor.casefold() for vendor in monitored_vendors} if monitored_vendors else None
+    uncovered: list[str] = []
+    seen: set[str] = set()
+    unmonitored_labels: list[str] = []
+    unmonitored_seen: set[str] = set()
+    any_covered = False
+    for entry in entries:
+        vendor, product, bounds = entry['vendor'], entry['product'], entry['bounds']
+        if not vendor or not product:
+            return None
+        covered = _cover_csaf_entry(vendor, product, None, bounds, rules) is not None
+        if covered:
+            any_covered = True
+        elif not monitored or vendor.casefold() in monitored:
+            label = f'{vendor}/{product}'
+            key = label.casefold()
+            if key not in seen:
+                seen.add(key)
+                uncovered.append(label)
+        else:
+            label = f'{vendor}/{product}'
             key = label.casefold()
             if key not in unmonitored_seen:
                 unmonitored_seen.add(key)
