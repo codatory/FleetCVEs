@@ -13,6 +13,7 @@ from nicegui import app, ui
 from pydantic import BaseModel
 
 import fleetcves as store
+import rules as rules_engine
 
 log = logging.getLogger(__name__)
 sync_state = 'Waiting for sync'
@@ -316,6 +317,15 @@ def has_unexcluded_product(products_text: str | None, excluded: set[tuple[str, s
     return False
 
 
+def uncovered_summary(uncovered: list[str] | None, limit: int = 4) -> str:
+    """Human-readable Inbox explanation listing which products block auto-filing."""
+    if not uncovered:
+        return 'Applicability could not be safely auto-resolved.'
+    shown = [item.replace('/', ' / ', 1) for item in uncovered[:limit]]
+    suffix = f' +{len(uncovered) - limit} more' if len(uncovered) > limit else ''
+    return 'Uncovered: ' + ', '.join(shown) + suffix
+
+
 def rule_summary(rule):
     product = f"{rule['vendor']} / {rule['product']}"
     if rule['kind'] == 'exclude':
@@ -362,19 +372,29 @@ def show_nvd_detail(cve_id):
         desc = weakness.get('description') or []
         ui.label('CWE: ' + ', '.join(d.get('value', '') for d in desc if isinstance(d, dict) and d.get('lang') == 'en')).classes('text-sm')
     ui.label('Affected configurations').classes('font-semibold mt-2')
+    active_rules = [rule for rule in store.rules_list() if rule.get('enabled')]
+    monitored_vendors = {v['vendor'].casefold() for v in store.coverage()}
 
-    def show_node(node, depth=0):
+    def show_node(node, depth=0, negated=False):
         if depth > _MAX_NODE_DEPTH or not isinstance(node, dict):
             return
+        is_negated = negated or bool(node.get('negate'))
         with ui.column().classes('ml-4 border-l pl-3 gap-1'):
             ui.label(f"{node.get('operator', 'OR')}" + (' · NOT' if node.get('negate') else '')).classes('text-sm font-medium')
             for match in node.get('cpeMatch') or []:
                 if not isinstance(match, dict):
                     continue
                 bounds = ', '.join(f'{key}: {match[key]}' for key in ('versionStartIncluding', 'versionStartExcluding', 'versionEndIncluding', 'versionEndExcluding') if key in match)
-                ui.label(f"{'Affected' if match.get('vulnerable') else 'Required context'}: {match.get('criteria', '—')}" + (f' · {bounds}' if bounds else '')).classes('font-mono text-xs break-all')
+                text = f"{'Affected' if match.get('vulnerable') else 'Required context'}: {match.get('criteria', '—')}" + (f' · {bounds}' if bounds else '')
+                status, rule_id = ('uncovered', None) if is_negated else rules_engine.match_status(match, active_rules, monitored_vendors)
+                if status == 'covered':
+                    ui.label(f'{text} · covered by rule #{rule_id}').classes('font-mono text-xs break-all line-through text-gray-400')
+                elif status == 'unmonitored':
+                    ui.label(f'{text} · unmonitored vendor').classes('font-mono text-xs break-all text-gray-400')
+                else:
+                    ui.label(text).classes('font-mono text-xs break-all')
             for child in node.get('children') or []:
-                show_node(child, depth + 1)
+                show_node(child, depth + 1, is_negated)
 
     configurations = cve.get('configurations') or []
     for configuration in configurations:
@@ -611,10 +631,16 @@ def index():
 
             def product_rule(cve_id):
                 all_pairs = store.advisory_products(cve_id)
-                pairs = available_rule_products(all_pairs, store.rules_list())
+                all_rules = store.rules_list()
+                pairs = available_rule_products(all_pairs, all_rules)
                 if not pairs:
                     ui.notify('All mapped products for this advisory are already marked as not deployed.', type='info')
                     return
+                active_rules = [rule for rule in all_rules if rule.get('enabled')]
+                uncovered = store.uncovered_by_cve([cve_id], active_rules).get(cve_id) or []
+                uncovered_keys = {label.casefold() for label in uncovered}
+                if uncovered_keys:
+                    pairs = sorted(pairs, key=lambda p: (f"{p['vendor']}/{p['product']}".casefold() not in uncovered_keys, p['vendor'].casefold(), p['product'].casefold()))
                 hidden = len(all_pairs) - len(pairs)
                 with ui.dialog() as dialog, ui.card().classes('w-full max-w-lg'):
                     ui.label('Create reusable product rule').classes('text-lg font-semibold')
@@ -665,7 +691,14 @@ def index():
                 all_rules = store.rules_list() if items else []
                 rules = {rule['id']: rule for rule in all_rules}
                 excluded_products = excluded_product_keys(all_rules)
-                monitored = store.coverage() if scope.value == 'covered' else []
+                monitored = store.coverage()
+                monitored_set = {v['vendor'].casefold() for v in monitored}
+                active_rules = [rule for rule in all_rules if rule.get('enabled')]
+                inbox_ids = [
+                    item['id'] for item in items
+                    if state_filter == 'inbox' and item.get('products') and not item.get('rule_ids') and item.get('disposition') != 'verified'
+                ]
+                uncovered_map = store.uncovered_by_cve(inbox_ids, active_rules, monitored_set) if inbox_ids else {}
                 with ui.row().classes('w-full items-center gap-2 flex-wrap'):
                     ui.label(f"{total:,} {'advisory' if total == 1 else 'advisories'}").classes('font-medium')
                     if scope.value == 'covered' and monitored:
@@ -722,7 +755,7 @@ def index():
                         elif not item.get('products'):
                             ui.label('No NVD product mapping · Manual review required.').classes('text-xs text-gray-600')
                         elif state_filter == 'inbox':
-                            ui.label('Applicability could not be safely auto-resolved.').classes('text-xs text-gray-600')
+                            ui.label(uncovered_summary(uncovered_map.get(item['id']))).classes('text-xs text-gray-600')
                         ui.label(f"Published {readable_date(item.get('published'))} · Updated {readable_date(item.get('modified'))}").classes('text-xs text-gray-500')
                         with ui.row().classes('items-center gap-1 flex-wrap'):
                             for label, disposition, hint in (('N/A', 'not_applicable', 'Not applicable; move to Reviewed'), ('Verified', 'verified', 'Confirmed affected; keep in Inbox'), ('Resolved', 'resolved', 'Remediated; move to Reviewed')):

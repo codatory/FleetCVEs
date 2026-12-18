@@ -22,7 +22,15 @@ from urllib.parse import urlencode, urljoin, urlsplit
 from urllib.request import HTTPError, Request, urlopen
 
 import csaf
-from rules import _branch_contains, _csaf_affected_products, _version, _vulnerable_matches, evaluate, evaluate_csaf
+from rules import (
+    _branch_contains,
+    _csaf_affected_products,
+    _version,
+    _vulnerable_matches,
+    evaluate,
+    evaluate_csaf,
+    uncovered_products,
+)
 
 DB_PATH = Path(os.environ.get('FLEETCVES_DB', 'fleetcves.sqlite3'))
 NVD_BASE = os.environ.get('NVD_API_BASE', 'https://services.nvd.nist.gov/rest/json').rstrip('/')
@@ -1085,6 +1093,53 @@ def advisory_detail(cve_id: str) -> dict[str, Any]:
 
 def advisory_products(cve_id: str) -> list[dict[str, Any]]:
     return rows('SELECT vendor,product FROM advisory_products WHERE cve_id=? ORDER BY vendor,product', (cve_id,))
+
+
+def uncovered_by_cve(
+    cve_ids: list[str],
+    active_rules: list[dict[str, Any]] | None = None,
+    monitored: set[str] | None = None,
+) -> dict[str, list[str] | None]:
+    """Return uncovered vendor/product strings per advisory ID using one batched SQLite query."""
+    if not cve_ids:
+        return {}
+    result: dict[str, list[str] | None] = {}
+    placeholders = ','.join('?' for _ in cve_ids)
+    with database() as db:
+        rules_list_active = _enabled(db) if active_rules is None else active_rules
+        monitored_set = _monitored(db) if monitored is None else monitored
+        for row in db.execute(f'SELECT id, raw FROM cves WHERE id IN ({placeholders})', cve_ids):  # noqa: S608
+            ident = row['id']
+            doc = _load_raw(row['raw'])
+            if not isinstance(doc, dict):
+                result[ident] = None
+                continue
+            uncovered = uncovered_products(doc, rules_list_active, monitored_set)
+            if uncovered is None and 'document' not in doc and not doc.get('configurations'):
+                csaf_uncovered: list[str] = []
+                seen: set[str] = set()
+                has_csaf = False
+                for (doc_raw,) in db.execute(
+                        '''SELECT d.raw FROM csaf_documents d
+                           JOIN csaf_document_cves l ON l.doc_id = d.id
+                           WHERE l.cve_id=? AND d.raw IS NOT NULL AND (d.status IS NULL OR d.status != 'superseded')''',
+                        (ident,)):
+                    parsed = _load_raw(doc_raw)
+                    if not isinstance(parsed, dict):
+                        continue
+                    has_csaf = True
+                    items = uncovered_products(parsed, rules_list_active, monitored_set)
+                    if items is None:
+                        csaf_uncovered = []
+                        has_csaf = False
+                        break
+                    for label in items:
+                        if label.casefold() not in seen:
+                            seen.add(label.casefold())
+                            csaf_uncovered.append(label)
+                uncovered = csaf_uncovered if has_csaf else None
+            result[ident] = uncovered
+    return result
 
 
 def csaf_details(cve_id: str) -> list[dict[str, Any]]:

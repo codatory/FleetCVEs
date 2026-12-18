@@ -152,6 +152,48 @@ def _affected_range(match, parts):
     return f'version {parts[5]}'
 
 
+def _cover_match(match: dict[str, Any], parts: list[str], rules: list[dict[str, Any]]) -> tuple[dict[str, Any], int] | None:
+    """Return the first enabled rule and numeric ID covering one vulnerable NVD match."""
+    for rule in rules:
+        if not rule.get('enabled', True) or rule.get('kind') not in ('exclude', 'baseline'):
+            continue
+        if not _matches_product(parts, rule):
+            continue
+        if rule['kind'] == 'baseline' and not _baseline_covers(match, parts, rule):
+            continue
+        if rule['kind'] == 'exclude' and rule.get('minimum_version') and not _older_covers(match, parts, rule):
+            continue
+        try:
+            rule_id = int(rule['id'])
+        except (KeyError, TypeError, ValueError):
+            continue
+        return rule, rule_id
+    return None
+
+
+def match_status(
+    match: dict[str, Any],
+    rules: list[dict[str, Any]],
+    monitored_vendors: set[str] | None = None,
+) -> tuple[str, int | None]:
+    """Classify one NVD cpeMatch as context, covered (with rule_id), unmonitored, or uncovered."""
+    if match.get('vulnerable') is False:
+        return 'context', None
+    if match.get('vulnerable') is not True:
+        return 'uncovered', None
+    parts = _cpe_parts(match.get('criteria'))
+    if parts is None or parts[2] not in ('a', 'o', 'h'):
+        return 'uncovered', None
+    covered = _cover_match(match, parts, rules)
+    if covered is not None:
+        return 'covered', covered[1]
+    monitored = {vendor.casefold() for vendor in monitored_vendors} if monitored_vendors else None
+    vendor_name = parts[3]
+    if monitored and vendor_name not in ('*', '-') and vendor_name.casefold() not in monitored:
+        return 'unmonitored', None
+    return 'uncovered', None
+
+
 def evaluate(
     cve: dict[str, Any],
     rules: list[dict[str, Any]],
@@ -172,22 +214,7 @@ def evaluate(
     unmonitored: list[str] = []
     unmonitored_seen: set[str] = set()
     for match, parts in matches:
-        covered = None
-        for rule in rules:
-            if not rule.get('enabled', True) or rule.get('kind') not in ('exclude', 'baseline'):
-                continue
-            if not _matches_product(parts, rule):
-                continue
-            if rule['kind'] == 'baseline' and not _baseline_covers(match, parts, rule):
-                continue
-            if rule['kind'] == 'exclude' and rule.get('minimum_version') and not _older_covers(match, parts, rule):
-                continue
-            try:
-                rule_id = int(rule['id'])
-            except (KeyError, TypeError, ValueError):
-                continue
-            covered = rule, rule_id
-            break
+        covered = _cover_match(match, parts, rules)
         if covered is None:
             vendor_name = parts[3]
             if monitored and vendor_name not in ('*', '-') and vendor_name.casefold() not in monitored:
@@ -515,3 +542,90 @@ def evaluate_csaf(
     if unmonitored:
         explanations.append(f"unmonitored vendor(s) not evaluated: {', '.join(unmonitored)}")
     return applied, '; '.join(explanations)
+
+
+def uncovered_products(
+    document: dict[str, Any],
+    rules: list[dict[str, Any]],
+    monitored_vendors: set[str] | None = None,
+) -> list[str] | None:
+    """Return deduplicated vendor/product strings blocking auto-filing, or None if config is unevaluable."""
+    monitored = {vendor.casefold() for vendor in monitored_vendors} if monitored_vendors else None
+    if 'document' in document:
+        entries = _csaf_affected_products(document)
+        if not entries:
+            return None
+        uncovered: list[str] = []
+        seen: set[str] = set()
+        unmonitored_labels: list[str] = []
+        unmonitored_seen: set[str] = set()
+        any_covered = False
+        for entry in entries:
+            vendor, product, fixed = entry['vendor'], entry['product'], entry['fixed']
+            if not vendor or not product:
+                return None
+            covered = False
+            for rule in rules:
+                if not rule.get('enabled', True) or rule.get('kind') not in ('exclude', 'baseline'):
+                    continue
+                if vendor.casefold() != str(rule.get('vendor', '')).casefold() or product.casefold() != str(rule.get('product', '')).casefold():
+                    continue
+                minimum = _version(rule.get('minimum_version')) if rule.get('minimum_version') else None
+                if rule['kind'] == 'baseline':
+                    if (fixed is None or minimum is None
+                            or not _branch_contains(minimum, rule.get('branch'))
+                            or not _branch_contains(fixed, rule.get('branch'))
+                            or _compare(fixed, minimum) > 0):
+                        continue
+                elif rule.get('minimum_version'):
+                    if fixed is None or minimum is None or _compare(fixed, minimum) > 0:
+                        continue
+                covered = True
+                break
+            if covered:
+                any_covered = True
+            elif not monitored or vendor.casefold() in monitored:
+                label = f'{vendor}/{product}'
+                key = label.casefold()
+                if key not in seen:
+                    seen.add(key)
+                    uncovered.append(label)
+            else:
+                label = f'{vendor}/{product}'
+                key = label.casefold()
+                if key not in unmonitored_seen:
+                    unmonitored_seen.add(key)
+                    unmonitored_labels.append(label)
+        if uncovered:
+            return uncovered
+        return [] if any_covered else unmonitored_labels
+
+    matches = _vulnerable_matches(document)
+    if matches is None:
+        return None
+    uncovered = []
+    seen = set()
+    unmonitored_labels = []
+    unmonitored_seen = set()
+    any_covered = False
+    for match, parts in matches:
+        status, _ = match_status(match, rules, monitored)
+        if status == 'covered':
+            any_covered = True
+        elif status == 'uncovered':
+            if parts[3] in ('*', '-') or parts[4] in ('*', '-'):
+                return None
+            label = f'{parts[3]}/{parts[4]}'
+            key = label.casefold()
+            if key not in seen:
+                seen.add(key)
+                uncovered.append(label)
+        elif status == 'unmonitored':
+            label = f'{parts[3]}/{parts[4]}'
+            key = label.casefold()
+            if key not in unmonitored_seen:
+                unmonitored_seen.add(key)
+                unmonitored_labels.append(label)
+    if uncovered:
+        return uncovered
+    return [] if any_covered else unmonitored_labels

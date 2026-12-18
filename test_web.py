@@ -154,6 +154,15 @@ class WebApiTest(unittest.TestCase):
         self.assertFalse(web.has_unexcluded_product('f5/nginx_plus', excluded))
         self.assertTrue(web.has_unexcluded_product('f5/nginx_plus, f5/big-ip_ltm', excluded))
         self.assertFalse(web.has_unexcluded_product('', excluded))
+        self.assertEqual(
+            web.uncovered_summary(['f5/a', 'f5/b']),
+            'Uncovered: f5 / a, f5 / b',
+        )
+        self.assertEqual(
+            web.uncovered_summary(['f5/a', 'f5/b', 'f5/c', 'f5/d', 'f5/e']),
+            'Uncovered: f5 / a, f5 / b, f5 / c, f5 / d +1 more',
+        )
+        self.assertEqual(web.uncovered_summary(None), 'Applicability could not be safely auto-resolved.')
 
 
 if __name__ == '__main__':

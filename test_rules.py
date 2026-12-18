@@ -2,7 +2,7 @@
 
 import unittest
 
-from rules import _csaf_affected_products, _version, evaluate, evaluate_csaf
+from rules import _csaf_affected_products, _version, evaluate, evaluate_csaf, match_status, uncovered_products
 
 
 def cpe(product='widget', version='1.4', vendor='acme'):
@@ -144,6 +144,21 @@ class EvaluateTest(unittest.TestCase):
             match(cpe(vendor='redhat', product='enterprise_linux')),
         )
         self.assertIsNone(evaluate(partial_f5, [f5_rule], monitored_vendors={'f5'}))
+
+    def test_match_status_and_uncovered_products_mirror_evaluate(self):
+        covered_m = match(cpe(vendor='f5', product='nginx_plus'))
+        uncovered_m = match(cpe(vendor='f5', product='big-ip_ltm'))
+        other_m = match(cpe(vendor='redhat', product='enterprise_linux'))
+        ctx_m = {'vulnerable': False, 'criteria': cpe(vendor='f5', product='platform')}
+        f5_rule = rule(7, vendor='f5', product='nginx_plus', reason='Not used')
+        self.assertEqual(match_status(covered_m, [f5_rule], {'f5'}), ('covered', 7))
+        self.assertEqual(match_status(uncovered_m, [f5_rule], {'f5'}), ('uncovered', None))
+        self.assertEqual(match_status(other_m, [f5_rule], {'f5'}), ('unmonitored', None))
+        self.assertEqual(match_status(ctx_m, [f5_rule], {'f5'}), ('context', None))
+        cve = advisory(covered_m, uncovered_m, other_m, ctx_m)
+        self.assertEqual(uncovered_products(cve, [f5_rule], {'f5'}), ['f5/big-ip_ltm'])
+        self.assertEqual(uncovered_products(cve, [f5_rule]), ['f5/big-ip_ltm', 'redhat/enterprise_linux'])
+        self.assertIsNone(uncovered_products(advisory(covered_m, negate=True), [f5_rule], {'f5'}))
 
 
 class EvaluateCsafTest(unittest.TestCase):
