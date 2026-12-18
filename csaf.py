@@ -367,7 +367,7 @@ def document_summary(document):
     """Human-readable summary from document notes (summary > general > details), else ''."""
     container = document.get('document')
     notes = container.get('notes') if isinstance(container, dict) else None
-    texts = {}
+    texts: dict[str, str] = {}
     for note in notes if isinstance(notes, list) else []:
         if isinstance(note, dict) and isinstance(note.get('text'), str):
             texts.setdefault(str(note.get('category', '')).lower(), note['text'])
@@ -402,7 +402,7 @@ def _vulnerabilities(document):
 
 def document_product_status(document, limit=10):
     """{status: {count, sample}} across vulnerabilities, truncated for display."""
-    summary = {}
+    summary: dict[str, dict[str, Any]] = {}
     for vulnerability in _vulnerabilities(document):
         status = vulnerability.get('product_status')
         if not isinstance(status, dict):
@@ -443,9 +443,12 @@ def document_remediations(document, limit=20):
 
 def document_metadata(document):
     """Field mapping onto the advisory model for storage and display."""
-    container = document.get('document') if isinstance(document.get('document'), dict) else {}
-    tracking = container.get('tracking') if isinstance(container.get('tracking'), dict) else {}
-    publisher = container.get('publisher') if isinstance(container.get('publisher'), dict) else {}
+    raw_container = document.get('document')
+    container: dict[str, Any] = raw_container if isinstance(raw_container, dict) else {}
+    raw_tracking = container.get('tracking')
+    tracking: dict[str, Any] = raw_tracking if isinstance(raw_tracking, dict) else {}
+    raw_publisher = container.get('publisher')
+    publisher: dict[str, Any] = raw_publisher if isinstance(raw_publisher, dict) else {}
     return {
         'tracking_id': _text(tracking.get('id')),
         'status': _text(tracking.get('status')),

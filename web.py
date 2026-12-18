@@ -324,7 +324,8 @@ def show_nvd_detail(cve_id):
             for metric in metrics or []:
                 if not isinstance(metric, dict):
                     continue
-                data = metric.get('cvssData') if isinstance(metric.get('cvssData'), dict) else {}
+                raw_data = metric.get('cvssData')
+                data = raw_data if isinstance(raw_data, dict) else {}
                 ui.label(f"{key}: {data.get('baseScore', '—')} {data.get('baseSeverity') or metric.get('baseSeverity') or ''} · {data.get('vectorString', '—')} ({metric.get('type', '—')})").classes('text-sm break-all')
     for weakness in cve.get('weaknesses') or []:
         if not isinstance(weakness, dict):
@@ -734,7 +735,8 @@ def index():
         completed_refresh()
     async def sync_and_refresh():
         await run_sync(force=True)
-        await _sync_task
+        if _sync_task:
+            await _sync_task
         inbox_refresh()
         archive_refresh()
         completed_refresh()

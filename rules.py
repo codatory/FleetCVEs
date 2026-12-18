@@ -1,6 +1,7 @@
 """Conservative advisory suppression rules for NVD configurations and CSAF advisories."""
 
 import re
+from typing import Any
 
 _NUMERIC = re.compile(r"[0-9]+(?:\.[0-9]+)*\Z")
 _MAX_DEPTH = 64
@@ -242,7 +243,9 @@ def _purl_namespace_name(purl):
 
 def _csaf_nodes(document):
     """Product tree nodes indexed by product_id and name, plus relationship component refs."""
-    by_name, by_id, rel_refs = {}, {}, {}
+    by_name: dict[str, dict[str, Any]] = {}
+    by_id: dict[str, dict[str, Any]] = {}
+    rel_refs: dict[str, str] = {}
 
     def register(node, product_obj=None):
         product = product_obj if isinstance(product_obj, dict) else (
@@ -290,7 +293,8 @@ def _csaf_identification(node, by_id=None, rel_refs=None):
     seen = set()
     current = node
     while isinstance(current, dict):
-        product = current.get('product') if isinstance(current.get('product'), dict) else {}
+        raw_product = current.get('product')
+        product: dict[str, Any] = raw_product if isinstance(raw_product, dict) else {}
         helper = current.get('product_identification_helper') or product.get('product_identification_helper')
         if isinstance(helper, dict):
             for criteria in _csaf_values(helper.get('cpe')):
@@ -320,7 +324,7 @@ def _csaf_vuln_remediation_fixes(vulnerability):
     A None sentinel in the set marks an unparseable or missing vendor_fix version so it
     cannot be silently ignored when another remediation exists for the same product.
     """
-    fixes = {}
+    fixes: dict[str, set[tuple[int, ...] | None]] = {}
     for remediation in vulnerability.get('remediations') or []:
         if not isinstance(remediation, dict):
             continue

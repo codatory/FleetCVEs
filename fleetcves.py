@@ -381,12 +381,13 @@ def sync_advisories(on_progress=None):
         total = 0
         while True:
             window_end = min(start + timedelta(days=119), end) if start else None
-            params = {'resultsPerPage': 2000}
-            if start:
+            params: dict[str, Any] = {'resultsPerPage': 2000}
+            if start is not None and window_end is not None:
                 params.update(lastModStartDate=start.isoformat(timespec='milliseconds').replace('+00:00', 'Z'),
                               lastModEndDate=window_end.isoformat(timespec='milliseconds').replace('+00:00', 'Z'))
             index = int(rows("SELECT value FROM metadata WHERE key='advisory_page_index'")[0]['value']) if not start and crawl else 0
-            log.info('NVD %s: starting at offset %s', f'{start.isoformat()} through {window_end.isoformat()}' if start else 'initial crawl', index)
+            window_label = f'{start.isoformat()} through {window_end.isoformat()}' if start is not None and window_end is not None else 'initial crawl'
+            log.info('NVD %s: starting at offset %s', window_label, index)
             while True:
                 data = request('cves/2.0', {**params, 'startIndex': index})
                 items = data.get('vulnerabilities') or []
@@ -404,7 +405,8 @@ def sync_advisories(on_progress=None):
                             continue
                         raw = json.dumps(cve, separators=(',', ':'), sort_keys=True)
                         severity = _severity(cve)
-                        descriptions = cve.get('descriptions') if isinstance(cve.get('descriptions'), list) else []
+                        raw_descs = cve.get('descriptions')
+                        descriptions = raw_descs if isinstance(raw_descs, list) else []
                         description = next(
                             (d['value'] for d in descriptions
                              if isinstance(d, dict) and d.get('lang') == 'en' and isinstance(d.get('value'), str)),
@@ -437,12 +439,12 @@ def sync_advisories(on_progress=None):
                 if index >= count:
                     break
             with database() as db:
-                checkpoint = crawl_started if not start else window_end.isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+                checkpoint = crawl_started if window_end is None else window_end.isoformat(timespec='milliseconds').replace('+00:00', 'Z')
                 db.execute("INSERT INTO metadata VALUES ('advisory_cursor', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (checkpoint,))
                 if not start:
                     db.execute("DELETE FROM metadata WHERE key IN ('advisory_page_index', 'advisory_crawl_started')")
             log.info('NVD checkpoint %s (%s processed this run)', checkpoint, total)
-            if not start:
+            if window_end is None:
                 start = datetime.fromisoformat(crawl_started.replace('Z', '+00:00')) - timedelta(seconds=1)
                 if crawl_started == end.isoformat(timespec='milliseconds').replace('+00:00', 'Z'):
                     break
@@ -918,7 +920,7 @@ def set_disposition(cve_id, disposition):
 
 def _where(search='', vendor='', product='', severity='', state='inbox', scope='all', source=''):
     clause = ['1=1']
-    params = []
+    params: list[Any] = []
     if search:
         escaped = search.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
         clause.append("(c.id LIKE ? ESCAPE '\\' OR c.description LIKE ? ESCAPE '\\')")
@@ -955,8 +957,9 @@ def _where(search='', vendor='', product='', severity='', state='inbox', scope='
               'unmapped': 'NOT EXISTS (SELECT 1 FROM advisory_products ap WHERE ap.cve_id=c.id)'}
     if scope not in scopes:
         raise ValueError('Unknown scope')
-    if scopes[scope]:
-        clause.append(scopes[scope])
+    scope_clause = scopes[scope]
+    if scope_clause:
+        clause.append(scope_clause)
     return ' AND '.join(clause), params
 
 
