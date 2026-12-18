@@ -1,5 +1,7 @@
 """HTTP API and localhost security tests for web.py."""
+import asyncio
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -106,6 +108,30 @@ class WebApiTest(unittest.TestCase):
         resp = self.client.get('/api/sync')
         self.assertEqual(resp.status_code, 200)
         self.assertIn('state', resp.json())
+
+    def test_forced_sync_queues_followup_pass_when_non_forced_sync_in_flight(self):
+        calls = []
+
+        async def run():
+            started = threading.Event()
+            release = threading.Event()
+
+            def fake_sync(force, progress):
+                calls.append(force)
+                if len(calls) == 1:
+                    started.set()
+                    release.wait(timeout=2)
+                return [{'source': 'nvd', 'count': 0, 'failed': 0, 'error': None}]
+
+            with patch.object(app, 'sync_all', side_effect=fake_sync):
+                await web.run_sync(force=False)
+                await asyncio.to_thread(started.wait, 2)
+                await web.run_sync(force=True)
+                release.set()
+                await web._sync_task
+
+        asyncio.run(run())
+        self.assertEqual(calls, [False, True])
 
 
 if __name__ == '__main__':

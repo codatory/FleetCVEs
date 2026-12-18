@@ -10,9 +10,11 @@ import ipaddress
 import json
 import logging
 import re
+import socket
 import time
 import xml.etree.ElementTree as ElementTree
 from datetime import UTC, datetime
+from typing import Any
 from urllib.error import HTTPError
 from urllib.parse import urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -29,7 +31,37 @@ _ATOM = '{http://www.w3.org/2005/Atom}'
 _SEVERITY_RANK = {'CRITICAL': 4, 'HIGH': 3, 'MEDIUM': 2, 'LOW': 1, 'NONE': 0}
 
 
-def validate_url(url, *, allow_private_host=None):
+def _check_ip_allowed(
+    address: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    url: str,
+    *,
+    host: str,
+    allow_private_host: str | None = None,
+) -> None:
+    """Reject loopback, link-local, unspecified, multicast, and unauthorized private IPs."""
+    # Unwrap IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1) consistently on Python 3.11+.
+    effective: ipaddress.IPv4Address | ipaddress.IPv6Address = (
+        address.ipv4_mapped if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped else address
+    )
+    if effective.is_loopback or effective.is_link_local or effective.is_unspecified or effective.is_multicast:
+        raise ValueError(f'Disallowed IP address in URL: {url}')
+    allowed = allow_private_host.lower().rstrip('.') if isinstance(allow_private_host, str) else None
+    if (effective.is_private or effective.is_reserved) and host != allowed:
+        raise ValueError(f'Private IP address is not allowed: {url}')
+
+
+def _resolve_host_ips(host: str) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    """Resolve a hostname to distinct IP addresses for SSRF validation."""
+    resolved: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    for _family, _socktype, _proto, _canonname, sockaddr in socket.getaddrinfo(host, None):
+        ip_text = str(sockaddr[0]).split('%', 1)[0]
+        addr = ipaddress.ip_address(ip_text)
+        if addr not in resolved:
+            resolved.append(addr)
+    return resolved
+
+
+def validate_url(url: str, *, allow_private_host: str | None = None, resolve_dns: bool = False) -> str:
     """Ensure a URL uses http(s) and does not target loopback, link-local, or unauthorized private hosts."""
     if not isinstance(url, str):
         raise ValueError('URL must be a string')
@@ -42,40 +74,47 @@ def validate_url(url, *, allow_private_host=None):
     try:
         address = ipaddress.ip_address(host)
     except ValueError:
+        if resolve_dns:
+            for resolved_ip in _resolve_host_ips(host):
+                _check_ip_allowed(resolved_ip, url, host=host, allow_private_host=allow_private_host)
         return url
-    if address.is_loopback or address.is_link_local or address.is_unspecified or address.is_multicast:
-        raise ValueError(f'Disallowed IP address in URL: {url}')
-    allowed = allow_private_host.lower().rstrip('.') if isinstance(allow_private_host, str) else None
-    if (address.is_private or address.is_reserved) and host != allowed:
-        raise ValueError(f'Private IP address is not allowed: {url}')
+    _check_ip_allowed(address, url, host=host, allow_private_host=allow_private_host)
     return url
 
 
 class _SafeRedirectHandler(HTTPRedirectHandler):
-    def __init__(self, allow_private_host=None):
+    def __init__(self, allow_private_host: str | None = None) -> None:
         self.allow_private_host = allow_private_host
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        validate_url(newurl, allow_private_host=self.allow_private_host)
+    def redirect_request(self, req: Request, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Request | None:
+        validate_url(newurl, allow_private_host=self.allow_private_host, resolve_dns=True)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def fetch(url, timeout=45, attempts=5, max_bytes=MAX_RESPONSE_BYTES, allow_private_host=None):
+def fetch(
+    url: str,
+    timeout: int = 45,
+    attempts: int = 5,
+    max_bytes: int = MAX_RESPONSE_BYTES,
+    allow_private_host: str | None = None,
+) -> bytes:
     """Fetch one CSAF resource; paced across processes, bounded in size, and retried on transient failures."""
     from fleetcves import _pace  # deferred: fleetcves imports this module
     validate_url(url, allow_private_host=allow_private_host)
     headers = {'User-Agent': _USER_AGENT}
     opener = build_opener(_SafeRedirectHandler(allow_private_host))
-    for attempt in range(max(1, attempts)):
+    tries = max(1, attempts)
+    for attempt in range(tries):
         try:
+            validate_url(url, allow_private_host=allow_private_host, resolve_dns=True)
             _pace(1.0)
             with opener.open(Request(url, headers=headers), timeout=timeout) as response:
-                data = response.read(max_bytes + 1)
+                data: bytes = response.read(max_bytes + 1)
                 if len(data) > max_bytes:
                     raise ValueError(f'Response from {url} exceeded {max_bytes} bytes')
                 return data
         except HTTPError as exc:
-            if exc.code != 429 and exc.code < 500 or attempt == attempts - 1:
+            if exc.code != 429 and exc.code < 500 or attempt == tries - 1:
                 raise
             wait = 5 * 2 ** attempt
             try:
@@ -84,10 +123,11 @@ def fetch(url, timeout=45, attempts=5, max_bytes=MAX_RESPONSE_BYTES, allow_priva
                 pass
             exc.close()
         except (OSError, http.client.HTTPException):
-            if attempt == attempts - 1:
+            if attempt == tries - 1:
                 raise
             wait = 5 * 2 ** attempt
         time.sleep(wait)
+    raise RuntimeError(f'Failed to fetch {url}')
 
 
 def provider_channels(base_url):

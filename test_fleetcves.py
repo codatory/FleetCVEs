@@ -3,6 +3,8 @@ import csv
 import http.client
 import io
 import json
+import os
+import stat
 import sys
 import tempfile
 import time
@@ -332,6 +334,46 @@ class AdvisoryTest(unittest.TestCase):
         with app.database() as db:
             mode = db.execute('PRAGMA journal_mode').fetchone()[0]
         self.assertEqual(mode.lower(), 'wal')
+        self.assertEqual(stat.S_IMODE(os.stat(app.DB_PATH).st_mode), 0o600)
+
+    def test_triage_stays_sparse_and_raw_is_zlib_compressed(self):
+        self.sync(advisory('CVE-2026-0001'), advisory('CVE-2026-0002'))
+        # Unreviewed inbox advisories must not create empty triage placeholder rows.
+        self.assertEqual(app.rows('SELECT COUNT(*) AS n FROM triage')[0]['n'], 0)
+        raw_type = app.rows("SELECT typeof(raw) AS t FROM cves WHERE id='CVE-2026-0001'")[0]['t']
+        self.assertEqual(raw_type, 'blob')
+        self.assertEqual(app.advisory_detail('CVE-2026-0001')['id'], 'CVE-2026-0001')
+        # Adding and then clearing notes deletes the empty triage row again.
+        app.set_notes('CVE-2026-0001', 'note')
+        self.assertEqual(app.rows('SELECT COUNT(*) AS n FROM triage')[0]['n'], 1)
+        app.set_notes('CVE-2026-0001', '')
+        self.assertEqual(app.rows('SELECT COUNT(*) AS n FROM triage')[0]['n'], 0)
+
+    def test_compact_database_compresses_text_raw_prunes_triage_and_drops_legacy(self):
+        cve = advisory('CVE-2026-0001', description='A' * 4000)
+        with app.database() as db:
+            db.execute('CREATE TABLE cpes (name TEXT PRIMARY KEY)')
+            db.execute("INSERT INTO cpes VALUES ('cpe:2.3:a:acme:router:1.0:*:*:*:*:*:*:*')")
+            db.execute("INSERT INTO cves(id,description,raw) VALUES (?,?,?)", (cve['id'], cve['descriptions'][0]['value'], json.dumps(cve)))
+            db.execute("INSERT INTO triage(cve_id,notes) VALUES (?,'')", (cve['id'],))
+        before, after = app.compact_database(drop_legacy=True)
+        self.assertGreater(before, 0)
+        self.assertGreater(after, 0)
+        self.assertEqual(app.rows("SELECT typeof(raw) AS t FROM cves WHERE id='CVE-2026-0001'")[0]['t'], 'blob')
+        self.assertEqual(app.rows('SELECT COUNT(*) AS n FROM triage')[0]['n'], 0)
+        self.assertEqual(app.rows("SELECT name FROM sqlite_master WHERE type='table' AND name='cpes'"), [])
+        self.assertEqual(app.advisory_detail('CVE-2026-0001')['id'], 'CVE-2026-0001')
+
+    def test_malformed_nvd_metrics_and_descriptions_do_not_crash_sync(self):
+        broken = {
+            'id': 'CVE-2026-4444',
+            'metrics': None,
+            'descriptions': [None, {'lang': 'en'}, {'lang': 'en', 'value': 'Valid text'}],
+        }
+        self.assertEqual(self.sync(broken), 1)
+        item = app.advisories(state='all')[0]
+        self.assertEqual(item['description'], 'Valid text')
+        self.assertIsNone(item['severity'])
 
     def test_pace_serializes_with_a_wall_clock_timestamp_file(self):
         path = app.DB_PATH.parent / f'{app.DB_PATH.name}.throttle'
@@ -347,8 +389,11 @@ class AdvisoryTest(unittest.TestCase):
     def test_legacy_completed_record_is_not_relabelled_as_resolved(self):
         self.sync(advisory())
         with app.database() as db:
-            db.execute('UPDATE triage SET completed_at=?,reviewed_modified=? WHERE cve_id=?', (app.now(), '2026-01-01T00:00:00.000Z', 'CVE-2026-1234'))
+            db.execute('DROP INDEX IF EXISTS triage_verified')
             db.execute('ALTER TABLE triage DROP COLUMN disposition')
+            db.execute('''INSERT INTO triage(cve_id,completed_at,reviewed_modified) VALUES (?,?,?)
+                ON CONFLICT(cve_id) DO UPDATE SET completed_at=excluded.completed_at,reviewed_modified=excluded.reviewed_modified''',
+                ('CVE-2026-1234', app.now(), '2026-01-01T00:00:00.000Z'))
         app.initialize()
         item = app.advisories(state='reviewed')[0]
         self.assertEqual(item['disposition'], 'completed')
@@ -405,12 +450,26 @@ class CliTest(unittest.TestCase):
     def test_cli_coverage_rules_and_export_subcommands(self):
         self._run_cli('add-coverage', 'cisco')
         self.assertEqual(json.loads(self._run_cli('coverage')), [{'vendor': 'cisco'}])
+        self._run_cli('remove-coverage', 'cisco')
+        self.assertEqual(json.loads(self._run_cli('coverage')), [])
         rule_id = int(self._run_cli('add-rule', 'exclude', 'cisco', 'unused', '--reason', 'Retired').strip())
         self.assertEqual(len(json.loads(self._run_cli('rules'))), 1)
         self._run_cli('disable-rule', str(rule_id))
         self.assertEqual(json.loads(self._run_cli('rules'))[0]['enabled'], 0)
+        self._run_cli('enable-rule', str(rule_id))
+        self.assertEqual(json.loads(self._run_cli('rules'))[0]['enabled'], 1)
         self._run_cli('delete-rule', str(rule_id))
         self.assertEqual(json.loads(self._run_cli('rules')), [])
+        with patch.object(app, 'request', return_value={'vulnerabilities': [{'cve': advisory()}], 'totalResults': 1}):
+            app.DB_PATH = Path(self.db_file)
+            app.sync_advisories()
+        self._run_cli('set-notes', 'CVE-2026-1234', 'cli note')
+        self._run_cli('set-disposition', 'CVE-2026-1234', 'verified')
+        item = json.loads(self._run_cli('inbox', '--state', 'verified'))[0]
+        self.assertEqual(item['notes'], 'cli note')
+        self._run_cli('set-disposition', 'CVE-2026-1234', 'reopen')
+        self.assertEqual(json.loads(self._run_cli('inbox', '--state', 'verified')), [])
+        self.assertIn('Compacted', self._run_cli('compact'))
         self.assertTrue(self._run_cli('export').startswith('CVE,Source,'))
 
 

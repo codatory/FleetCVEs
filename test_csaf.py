@@ -1,6 +1,7 @@
 """End-to-end CSAF provider tests using fixture feeds and documents, without live requests."""
 import http.client
 import io
+import ipaddress
 import json
 import tempfile
 import unittest
@@ -491,9 +492,11 @@ class CsafTest(unittest.TestCase):
         raw = json.dumps(doc)
         with app.database() as db:
             db.execute("INSERT INTO cves(id,description,raw,sources) VALUES ('RHSA-2026:7777','desc',?,'csaf')", (raw,))
-            db.execute("INSERT INTO csaf_documents(tracking_id,provider_id,cve_id,cve_ids,raw) VALUES ('RHSA-2026:7777',?,'RHSA-2026:7777','[\"CVE-2026-0001\"]',?)",
-                       (provider['id'], raw))
-            db.execute("INSERT INTO csaf_document_cves(tracking_id,cve_id) VALUES ('RHSA-2026:7777','RHSA-2026:7777')")
+            cur = db.execute(
+                "INSERT INTO csaf_documents(doc_key,tracking_id,provider_id,cve_id,cve_ids,raw) VALUES ('1:RHSA-2026:7777','RHSA-2026:7777',?,'RHSA-2026:7777','[\"CVE-2026-0001\"]',?)",
+                (provider['id'], raw),
+            )
+            db.execute("INSERT INTO csaf_document_cves(doc_id,cve_id) VALUES (?,'RHSA-2026:7777')", (cur.lastrowid,))
         app.set_disposition('RHSA-2026:7777', 'verified')
         app.reconcile_csaf()
         inbox = app.advisories(state='inbox')
@@ -559,6 +562,68 @@ class CsafTest(unittest.TestCase):
             self.assertEqual(self.sync_provider(provider), (2, 0, 2))
         self.assertFalse(any(u.startswith('file:') or '127.0.0.1' in u for u in called))
 
+    def test_dns_resolution_blocks_hostnames_resolving_to_loopback_or_private(self):
+        with patch.object(csaf, '_resolve_host_ips', return_value=[ipaddress.ip_address('127.0.0.1')]):
+            with self.assertRaisesRegex(ValueError, 'Disallowed IP'):
+                csaf.validate_url('https://rebind.example/csaf/', resolve_dns=True)
+        with patch.object(csaf, '_resolve_host_ips', return_value=[ipaddress.ip_address('::ffff:127.0.0.1')]):
+            with self.assertRaisesRegex(ValueError, 'Disallowed IP'):
+                csaf.validate_url('https://rebind6.example/csaf/', resolve_dns=True)
+        with patch.object(csaf, '_resolve_host_ips', return_value=[ipaddress.ip_address('10.0.0.1')]):
+            with self.assertRaisesRegex(ValueError, 'Private IP'):
+                csaf.validate_url('https://internal.example/csaf/', resolve_dns=True)
+            self.assertEqual(
+                csaf.validate_url('https://internal.example/csaf/', allow_private_host='internal.example', resolve_dns=True),
+                'https://internal.example/csaf/',
+            )
+
+    def test_same_tracking_id_across_providers_or_channels_does_not_overwrite(self):
+        p1 = self.add_provider('https://p1.test/feed/', name='P1')
+        p2 = self.add_provider('https://p2.test/feed/', name='P2')
+        with patch.object(app, 'request', return_value={'vulnerabilities': [{'cve': nvd_cve('CVE-2026-0001')}], 'totalResults': 1}):
+            app.sync_advisories()
+        d1 = csaf_document(tracking_id='CVE-2026-0001', cve='CVE-2026-0001', summary='Advisory copy')
+        d2 = csaf_document(tracking_id='CVE-2026-0001', cve='CVE-2026-0001', summary='VEX copy')
+        self.assertTrue(app.ingest_csaf_document(d1, p1, 'https://p1.test/advisories/CVE-2026-0001.json'))
+        self.assertTrue(app.ingest_csaf_document(d2, p2, 'https://p2.test/vex/CVE-2026-0001.json'))
+        details = app.csaf_details('CVE-2026-0001')
+        self.assertEqual(len(details), 2)
+        self.assertEqual({d['url'] for d in details},
+                         {'https://p1.test/advisories/CVE-2026-0001.json', 'https://p2.test/vex/CVE-2026-0001.json'})
+
+    def test_csaf_revision_dropping_cve_resets_sources_back_to_nvd(self):
+        provider = self.add_provider()
+        with patch.object(app, 'request', return_value={
+            'vulnerabilities': [{'cve': nvd_cve('CVE-2026-0001')}, {'cve': nvd_cve('CVE-2026-0002')}],
+            'totalResults': 2,
+        }):
+            app.sync_advisories()
+        doc = csaf_document(tracking_id='RHSA-2026:5555', cve='CVE-2026-0001')
+        doc['vulnerabilities'].append({'cve': 'CVE-2026-0002', 'product_status': {'known_affected': ['Widget Pro']}})
+        app.ingest_csaf_document(doc, provider, FEED + 'rev.json')
+        revised = csaf_document(tracking_id='RHSA-2026:5555', cve='CVE-2026-0001', version='2')
+        app.ingest_csaf_document(revised, provider, FEED + 'rev.json')
+        items = {item['id']: item for item in app.advisories(state='all')}
+        self.assertEqual(items['CVE-2026-0001']['sources'], 'nvd,csaf')
+        self.assertEqual(items['CVE-2026-0002']['sources'], 'nvd')
+
+    def test_legacy_csaf_documents_table_migrates_to_doc_key_schema(self):
+        provider = self.add_provider()
+        doc = csaf_document()
+        with app.database() as db:
+            db.execute('DROP TABLE csaf_document_cves')
+            db.execute('DROP TABLE csaf_documents')
+            db.execute('''CREATE TABLE csaf_documents (
+                tracking_id TEXT PRIMARY KEY, provider_id INTEGER REFERENCES csaf_providers(id),
+                cve_id TEXT REFERENCES cves(id), cve_ids TEXT NOT NULL DEFAULT '[]', raw TEXT,
+                status TEXT, title TEXT, publisher TEXT, initial_release TEXT, current_release TEXT,
+                severity TEXT, url TEXT, synced_at TEXT)''')
+            db.execute("INSERT INTO cves(id,description,raw,sources) VALUES ('RHSA-2026:0001','desc',?,'csaf')", (json.dumps(doc),))
+            db.execute("INSERT INTO csaf_documents(tracking_id,provider_id,cve_id,cve_ids,raw,url) VALUES ('RHSA-2026:0001',?,'RHSA-2026:0001','[\"CVE-2026-0001\"]',?,?)",
+                       (provider['id'], json.dumps(doc), FEED + '2026/doc.json'))
+        app.initialize()
+        self.assertEqual(len(app.csaf_details('RHSA-2026:0001')), 1)
+
 
 class CsafUnitTest(unittest.TestCase):
     def test_fetch_enforces_size_limit_and_retries_incomplete_read(self):
@@ -574,13 +639,16 @@ class CsafUnitTest(unittest.TestCase):
 
         opener = MagicMock()
         opener.open.side_effect = [http.client.IncompleteRead(b'part'), FakeResponse(b'ok')]
+        public_ip = [ipaddress.ip_address('93.184.216.34')]
         with patch.object(csaf, 'build_opener', return_value=opener), \
+                patch.object(csaf, '_resolve_host_ips', return_value=public_ip), \
                 patch('fleetcves._pace'), patch('time.sleep'):
             self.assertEqual(csaf.fetch('https://csaf.test/doc.json'), b'ok')
         self.assertEqual(opener.open.call_count, 2)
 
         opener.open.side_effect = [FakeResponse(b'0123456789')]
         with patch.object(csaf, 'build_opener', return_value=opener), \
+                patch.object(csaf, '_resolve_host_ips', return_value=public_ip), \
                 patch('fleetcves._pace'):
             with self.assertRaisesRegex(ValueError, 'exceeded'):
                 csaf.fetch('https://csaf.test/huge.json', max_bytes=5)

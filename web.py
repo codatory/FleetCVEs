@@ -15,14 +15,15 @@ import fleetcves as store
 
 log = logging.getLogger(__name__)
 sync_state = 'Waiting for sync'
-_sync_task = None
-_sync_worker_task = None
+_sync_task: asyncio.Task[None] | None = None
+_sync_worker_task: asyncio.Task[None] | None = None
+_force_resync_pending = False
 sync_generation = 0
 _LOCAL_HOSTS = {'127.0.0.1', 'localhost', '::1'}
 _MAX_NODE_DEPTH = 64
 
 
-def _host_without_port(host_header):
+def _host_without_port(host_header: str | None) -> str:
     if not host_header:
         return ''
     host = host_header.strip().lower()
@@ -195,9 +196,11 @@ def api_export_csv(search: str = '', vendor: str = '', product: str = '', severi
     )
 
 
-async def run_sync(force=False):
-    global sync_state, _sync_task
+async def run_sync(force: bool = False) -> None:
+    global sync_state, _sync_task, _force_resync_pending
     if _sync_task and not _sync_task.done():
+        if force:
+            _force_resync_pending = True
         return
 
     def progress(*args):
@@ -209,22 +212,28 @@ async def run_sync(force=False):
             fetched, ingested = args
             sync_state = f'Syncing CSAF advisories · {fetched:,} fetched · {ingested:,} new or updated'
 
-    async def work():
-        global sync_state, sync_generation
-        sync_state = 'Syncing…'
-        try:
-            results = await asyncio.to_thread(store.sync_all, force, progress)
-            parts = []
-            for result in results:
-                label = result.get('name') or str(result.get('source', 'source')).upper()
-                parts.append(f'{label} failed' if result.get('error') else f"{label} · {result.get('count', 0):,} checked")
-            sync_state = f"Sync complete {store.now()[11:16]} UTC · " + ' · '.join(parts)
-        except Exception as exc:
-            sync_state = f'Sync failed: {exc}'
-            log.exception('Advisory sync failed')
-        sync_generation += 1
+    async def work(initial_force: bool) -> None:
+        global sync_state, sync_generation, _force_resync_pending
+        run_force = initial_force
+        while True:
+            _force_resync_pending = False
+            sync_state = 'Syncing…'
+            try:
+                results = await asyncio.to_thread(store.sync_all, run_force, progress)
+                parts = []
+                for result in results:
+                    label = result.get('name') or str(result.get('source', 'source')).upper()
+                    parts.append(f'{label} failed' if result.get('error') else f"{label} · {result.get('count', 0):,} checked")
+                sync_state = f"Sync complete {store.now()[11:16]} UTC · " + ' · '.join(parts)
+            except Exception as exc:
+                sync_state = f'Sync failed: {exc}'
+                log.exception('Advisory sync failed')
+            sync_generation += 1
+            if not _force_resync_pending:
+                break
+            run_force = True
 
-    _sync_task = asyncio.create_task(work())
+    _sync_task = asyncio.create_task(work(force))
 
 
 async def sync_worker():
@@ -658,10 +667,16 @@ def index():
                         ui.label(product_summary(item.get('products'))).classes('text-sm font-medium')
                         ui.label(item.get('description') or 'No English description supplied by NVD.').classes('text-sm line-clamp-2')
                         if item.get('rule_ids'):
-                            for rid in json.loads(item['rule_ids']):
-                                if rid in rules:
-                                    ui.label('Auto-filed by: ' + rule_summary(rules[rid])).classes('text-xs text-gray-700')
-                            if not any(rid in rules for rid in json.loads(item['rule_ids'])):
+                            try:
+                                parsed_rids = json.loads(item['rule_ids'])
+                            except ValueError:
+                                parsed_rids = []
+                            if not isinstance(parsed_rids, list):
+                                parsed_rids = []
+                            matched_rules = [rules[rid] for rid in parsed_rids if rid in rules]
+                            for rule in matched_rules:
+                                ui.label('Auto-filed by: ' + rule_summary(rule)).classes('text-xs text-gray-700')
+                            if not matched_rules:
                                 ui.label('Auto-filed by a rule that is no longer present.').classes('text-xs text-gray-700')
                         elif item.get('disposition') == 'verified':
                             ui.label('Verified manually; remains in Inbox.').classes('text-xs text-gray-600')

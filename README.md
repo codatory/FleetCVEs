@@ -76,13 +76,18 @@ fleetcves inbox --state inbox
 fleetcves inbox --state reviewed --search CVE-2026
 fleetcves inbox --source csaf
 fleetcves add-coverage cisco
+fleetcves remove-coverage cisco
 fleetcves coverage
 fleetcves add-rule exclude cisco unused_product --reason 'Not deployed'
 fleetcves add-rule baseline cisco ios_xe --branch 17.6 --minimum-version 17.6.6
 fleetcves add-rule older f5 big-ip_local_traffic_manager --minimum-version 17.1.3 --reason 'Older branches retired'
 fleetcves rules
 fleetcves disable-rule 1
+fleetcves enable-rule 1
 fleetcves delete-rule 1
+fleetcves set-disposition CVE-2026-1234 verified
+fleetcves set-disposition CVE-2026-1234 reopen
+fleetcves set-notes CVE-2026-1234 'Patched in maintenance window'
 fleetcves csaf-providers
 fleetcves add-csaf-provider https://security.access.redhat.com/data/csaf/v2/advisories/ --name 'Red Hat' --interval 21600
 fleetcves disable-csaf-provider 1
@@ -90,6 +95,7 @@ fleetcves enable-csaf-provider 1
 fleetcves remove-csaf-provider 1
 fleetcves export --state inbox --vendor cisco > inbox.csv
 fleetcves export --source csaf > csaf.csv
+fleetcves compact --drop-legacy
 fleetcves --db /path/to/fleet.sqlite3 sync
 ```
 
@@ -114,7 +120,7 @@ In the UI, choose N/A, Verified, or Resolved on an advisory; change status or re
 
 ## Existing databases
 
-Schema initialization is idempotent. Existing cves rows gain raw JSON and display product columns; vulnerable CPE vendor/product pairs are indexed from stored raw NVD records once on upgrade and updated on source corrections. Existing manually completed advisories remain under Reviewed with the legacy **Completed** label; they are not silently reclassified as Resolved. Old CPE catalog, findings, and statuses tables are left intact. Nonempty legacy per-CPE statuses are copied into advisory notes, retaining their CPE names; they are **not** assumed to mean manual completion. Historical CVEs without raw configurations appear under **No product mapping** until NVD imports them. Old CPE tracking/polling commands are removed; a fresh advisory sync is needed for complete coverage.
+Schema initialization is idempotent, enables SQLite WAL mode, sets owner-only (`0600`) file permissions, stores new/updated raw JSON blobs zlib-compressed, and keeps `triage` sparse (deleting empty inbox placeholder rows on upgrade). Existing cves rows gain raw JSON and display product columns; vulnerable CPE vendor/product pairs are indexed from stored raw NVD records once on upgrade and updated on source corrections. Existing manually completed advisories remain under Reviewed with the legacy **Completed** label; they are not silently reclassified as Resolved. Old CPE catalog (`cpes`), `findings`, and `statuses` tables are left intact automatically on upgrade. Nonempty legacy per-CPE statuses are copied into advisory notes, retaining their CPE names; they are **not** assumed to mean manual completion. Run `fleetcves compact` to zlib-compress legacy uncompressed `raw` JSON rows and `VACUUM` free space (add `--drop-legacy` to also drop unused `cpes`, `findings`, and `statuses` tables and reclaim their space). Historical CVEs without raw configurations appear under **No product mapping** until NVD imports them. Old CPE tracking/polling commands are removed; a fresh advisory sync is needed for complete coverage.
 
 ## Check
 
