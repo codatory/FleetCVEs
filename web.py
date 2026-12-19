@@ -22,6 +22,7 @@ _sync_task: asyncio.Task[None] | None = None
 _sync_worker_task: asyncio.Task[None] | None = None
 _enrich_task: asyncio.Task[None] | None = None
 _force_resync_pending = False
+_full_enrich_pending = False
 sync_generation = 0
 _LOCAL_HOSTS = {'127.0.0.1', 'localhost', '::1'}
 _MAX_NODE_DEPTH = 64
@@ -385,7 +386,9 @@ async def run_sync(force: bool = False) -> None:
         global sync_state, sync_generation, _force_resync_pending
         run_force = initial_force
         while True:
-            _force_resync_pending = False
+            if _force_resync_pending:
+                run_force = True
+                _force_resync_pending = False
             sync_state = 'Syncing…'
             try:
                 results = await asyncio.to_thread(store.sync_all, run_force, progress)
@@ -402,13 +405,16 @@ async def run_sync(force: bool = False) -> None:
             if not _force_resync_pending:
                 break
             run_force = True
+            _force_resync_pending = False
 
     _sync_task = asyncio.create_task(work(force))
 
 
 async def run_enrich(full: bool = False) -> None:
-    global enrich_state, _enrich_task
+    global enrich_state, _enrich_task, _full_enrich_pending
     if _enrich_task and not _enrich_task.done():
+        if full:
+            _full_enrich_pending = True
         return
 
     def progress(stage: str, processed: int, total: int) -> None:
@@ -420,21 +426,30 @@ async def run_enrich(full: bool = False) -> None:
         )
         enrich_state = f'{label} · {processed:,}/{total:,}'
 
-    async def work() -> None:
-        global enrich_state, sync_generation
-        enrich_state = 'Enriching advisories…'
-        try:
-            summary = await asyncio.to_thread(store.enrich_advisories, progress, full=full)
-            enrich_state = (
-                f"Enriched {summary['enriched_cves']:,} advisories · "
-                f"{summary['learned_vendors']:,} vendor / {summary['learned_products']:,} product aliases"
-            )
-        except Exception as exc:
-            enrich_state = f'Enrichment failed: {exc}'
-            log.exception('Background enrichment failed')
-        sync_generation += 1
+    async def work(initial_full: bool) -> None:
+        global enrich_state, sync_generation, _full_enrich_pending
+        run_full = initial_full
+        while True:
+            if _full_enrich_pending:
+                run_full = True
+                _full_enrich_pending = False
+            enrich_state = 'Enriching advisories…'
+            try:
+                summary = await asyncio.to_thread(store.enrich_advisories, progress, full=run_full)
+                enrich_state = (
+                    f"Enriched {summary['enriched_cves']:,} advisories · "
+                    f"{summary['learned_vendors']:,} vendor / {summary['learned_products']:,} product aliases"
+                )
+            except Exception as exc:
+                enrich_state = f'Enrichment failed: {exc}'
+                log.exception('Background enrichment failed')
+            sync_generation += 1
+            if not _full_enrich_pending:
+                break
+            run_full = True
+            _full_enrich_pending = False
 
-    _enrich_task = asyncio.create_task(work())
+    _enrich_task = asyncio.create_task(work(full))
 
 
 async def sync_worker():
@@ -467,20 +482,26 @@ def api_enrich_status():
     return {'state': enrich_state, 'needed': store.enrichment_needed()}
 
 
-@app.on_startup
-async def startup():
+async def startup() -> None:
     global _sync_worker_task
+    store.reset_shutdown()
     store.initialize()
     if store.enrichment_needed():
         await run_enrich(full=False)
     _sync_worker_task = asyncio.create_task(sync_worker())
 
 
-@app.on_shutdown
-async def shutdown():
-    for task in (_sync_worker_task, _sync_task, _enrich_task):
-        if task and not task.done():
-            task.cancel()
+async def shutdown() -> None:
+    store.request_shutdown()
+    tasks = [t for t in (_sync_worker_task, _sync_task, _enrich_task) if t and not t.done()]
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+app.on_startup(startup)
+app.on_shutdown(shutdown)
 
 
 def readable_date(value):
@@ -1120,27 +1141,58 @@ def index():
             versions_label = ui.label('').classes('text-xs font-medium text-blue-900 bg-blue-50 border border-blue-200 rounded px-2.5 py-1.5 w-full')
             versions_label.set_visibility(False)
 
-            def update_preview() -> None:
+            preview_state: dict[str, Any] = {'last': None, 'seq': 0, 'task': None}
+
+            async def _run_preview(seq: int, v_txt: str, p_txt: str, delay: float) -> None:
+                try:
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                    if dialog.is_deleted or seq != preview_state['seq']:
+                        return
+                    profile = await asyncio.to_thread(store.product_version_profile, v_txt, p_txt, 40)
+                    if dialog.is_deleted or seq != preview_state['seq']:
+                        return
+                    matched = profile['matched_products']
+                    if not matched:
+                        preview_label.text = 'Matches 0 known products currently in DB (will still match future CVEs).'
+                        versions_label.set_visibility(False)
+                    else:
+                        sample = ', '.join(matched[:6]) + (f' +{len(matched) - 6} more' if len(matched) > 6 else '')
+                        preview_label.text = f"Matches {len(matched)} known {'product' if len(matched) == 1 else 'products'}: {sample}"
+                        v_summary = version_profile_summary(profile)
+                        versions_label.text = v_summary
+                        versions_label.set_visibility(bool(v_summary))
+                except asyncio.CancelledError:
+                    return
+
+            def schedule_preview(delay: float = 0.25) -> None:
                 v_txt = (rvendor.value or '').strip()
                 p_txt = (rproduct.value or '').strip()
+                key = (v_txt, p_txt)
+                if key == preview_state['last']:
+                    return
+                preview_state['last'] = key
+                preview_state['seq'] += 1
+                seq = preview_state['seq']
+                prev_task = preview_state['task']
+                if prev_task and not prev_task.done():
+                    prev_task.cancel()
                 if not v_txt or not p_txt:
                     preview_label.text = ''
                     versions_label.set_visibility(False)
+                    preview_state['task'] = None
                     return
-                profile = store.product_version_profile(v_txt, p_txt, sample_limit=40)
-                matched = profile['matched_products']
-                if not matched:
-                    preview_label.text = 'Matches 0 known products currently in DB (will still match future CVEs).'
-                    versions_label.set_visibility(False)
-                else:
-                    sample = ', '.join(matched[:6]) + (f' +{len(matched) - 6} more' if len(matched) > 6 else '')
-                    preview_label.text = f"Matches {len(matched)} known {'product' if len(matched) == 1 else 'products'}: {sample}"
-                    v_summary = version_profile_summary(profile)
-                    versions_label.text = v_summary
-                    versions_label.set_visibility(bool(v_summary))
+                preview_state['task'] = asyncio.create_task(_run_preview(seq, v_txt, p_txt, delay))
 
-            rvendor.on_value_change(lambda _: update_preview())
-            rproduct.on_value_change(lambda _: update_preview())
+            def _cancel_preview_on_close(e: Any) -> None:
+                if not e.value:
+                    prev_task = preview_state['task']
+                    if prev_task and not prev_task.done():
+                        prev_task.cancel()
+
+            dialog.on_value_change(_cancel_preview_on_close)
+            rvendor.on_value_change(lambda _: schedule_preview())
+            rproduct.on_value_change(lambda _: schedule_preview())
             branch = ui.input('Numeric branch (e.g. 17.6)', value=(existing.get('branch') or '') if existing else '').props('dense outlined').classes('w-full')
             minimum = ui.input('Version(s)', value=(existing.get('minimum_version') or '') if existing else '').props('dense outlined').classes('w-full')
             hint = ui.label('').classes('text-xs text-gray-700')
@@ -1163,7 +1215,7 @@ def index():
 
             kind.on_value_change(lambda e: sync_visibility(e.value))
             sync_visibility(default_kind)
-            update_preview()
+            schedule_preview(delay=0.0)
 
             async def save() -> None:
                 selected_kind = kind.value
@@ -1246,16 +1298,34 @@ def index():
 
             existing_container = ui.column().classes('w-full gap-1.5 bg-gray-50 border border-gray-300 rounded p-3')
 
+            pair_preview_state: dict[str, Any] = {'seq': 0, 'task': None}
+
+            async def _load_pair_versions(seq: int, v_name: str, p_name: str) -> None:
+                try:
+                    profile = await asyncio.to_thread(store.product_version_profile, v_name, [p_name], 40)
+                    if dialog.is_deleted or seq != pair_preview_state['seq']:
+                        return
+                    v_summary = version_profile_summary(profile)
+                    pair_versions_label.text = v_summary
+                    pair_versions_label.set_visibility(bool(v_summary))
+                except asyncio.CancelledError:
+                    return
+
             def refresh_existing_rules() -> None:
                 existing_container.clear()
+                pair_preview_state['seq'] += 1
+                seq = pair_preview_state['seq']
+                prev_task = pair_preview_state['task']
+                if prev_task and not prev_task.done():
+                    prev_task.cancel()
                 if pair.value is None or not (0 <= pair.value < len(pairs)):
                     pair_versions_label.set_visibility(False)
                     existing_container.set_visibility(False)
+                    pair_preview_state['task'] = None
                     return
                 sel = pairs[pair.value]
-                v_summary = version_profile_summary(store.product_version_profile(sel['vendor'], [sel['product']], sample_limit=40))
-                pair_versions_label.text = v_summary
-                pair_versions_label.set_visibility(bool(v_summary))
+                pair_versions_label.set_visibility(False)
+                pair_preview_state['task'] = asyncio.create_task(_load_pair_versions(seq, sel['vendor'], sel['product']))
                 vendor_rules = [r for r in all_rules if r['vendor'].casefold() == sel['vendor'].casefold()]
                 if not vendor_rules:
                     existing_container.set_visibility(False)
@@ -1287,6 +1357,13 @@ def index():
 
                         attach_btn = ui.button('Add to rule', on_click=attach_to_existing).props('unelevated dense no-caps color=primary')
 
+            def _cancel_pair_preview_on_close(e: Any) -> None:
+                if not e.value:
+                    prev_task = pair_preview_state['task']
+                    if prev_task and not prev_task.done():
+                        prev_task.cancel()
+
+            dialog.on_value_change(_cancel_pair_preview_on_close)
             pair.on_value_change(lambda _: refresh_existing_rules())
             refresh_existing_rules()
 
@@ -2129,8 +2206,8 @@ def index():
                                     ui.label('No matching products.').classes('text-sm text-gray-700 p-4')
                                     return
 
-                                def open_versions_dialog(vendor_name: str, product_name: str) -> None:
-                                    prof = store.product_version_profile(vendor_name, [product_name], sample_limit=80)
+                                async def open_versions_dialog(vendor_name: str, product_name: str) -> None:
+                                    prof = await asyncio.to_thread(store.product_version_profile, vendor_name, [product_name], 80)
                                     with dialog_host, ui.dialog() as vdialog, ui.card().classes('w-full max-w-lg'):
                                         ui.label(f'{vendor_name} / {product_name}').classes('font-mono text-base font-bold text-gray-900 break-all')
                                         ui.label(f"Sampled {prof['sampled_cves']} most recent {'advisory' if prof['sampled_cves'] == 1 else 'advisories'}").classes('text-xs text-gray-600')

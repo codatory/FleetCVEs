@@ -161,6 +161,62 @@ class WebApiTest(unittest.TestCase):
         asyncio.run(run())
         self.assertEqual(calls, [False, True])
 
+    def test_forced_sync_not_dropped_when_arriving_before_work_starts(self):
+        calls = []
+
+        async def run():
+            def fake_sync(force, progress):
+                calls.append(force)
+                return [{'source': 'nvd', 'count': 0, 'failed': 0, 'error': None}]
+
+            with patch.object(app, 'sync_all', side_effect=fake_sync), patch.object(app, 'enrich_advisories', return_value={'learned_vendors': 0, 'learned_products': 0, 'enriched_cves': 0, 'suggestions': 0}):
+                await web.run_sync(force=False)
+                await web.run_sync(force=True)
+                await web._sync_task
+                if web._enrich_task:
+                    await web._enrich_task
+
+        asyncio.run(run())
+        self.assertIn(True, calls)
+
+    def test_full_enrich_queued_when_incremental_enrich_is_running(self):
+        calls = []
+
+        async def run():
+            started = threading.Event()
+            release = threading.Event()
+
+            def fake_enrich(progress, full=False):
+                calls.append(full)
+                if len(calls) == 1:
+                    started.set()
+                    release.wait(timeout=2)
+                return {'learned_vendors': 0, 'learned_products': 0, 'enriched_cves': 0, 'suggestions': 0}
+
+            with patch.object(app, 'enrich_advisories', side_effect=fake_enrich):
+                await web.run_enrich(full=False)
+                await asyncio.to_thread(started.wait, 2)
+                await web.run_enrich(full=True)
+                release.set()
+                await web._enrich_task
+
+        asyncio.run(run())
+        self.assertEqual(calls, [False, True])
+
+    def test_shutdown_signals_store_and_awaits_cancelled_tasks(self):
+        async def run():
+            web._sync_worker_task = asyncio.create_task(asyncio.sleep(60))
+            await asyncio.sleep(0)
+            try:
+                await web.shutdown()
+                self.assertTrue(web._sync_worker_task.done())
+                self.assertTrue(app._shutdown_event.is_set())
+            finally:
+                web._sync_worker_task = None
+                app.reset_shutdown()
+
+        asyncio.run(run())
+
     def test_csaf_progress_updates_sync_state_with_provider_and_totals(self):
         seen_states = []
 

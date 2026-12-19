@@ -1,8 +1,8 @@
 """Conservative advisory suppression rules for NVD configurations and CSAF advisories."""
 
 import fnmatch
-from functools import lru_cache
 import re
+from functools import lru_cache
 from typing import Any
 
 _NUMERIC = re.compile(r"[0-9]+(?:\.[0-9]+)*\Z")
@@ -949,7 +949,7 @@ def _refine_csaf_bounds(
     if hi is None or hi_exc:
         return bounds, None
     has_non_numeric_under_hi = any(
-        exact is None and lead is not None and len(lead) >= len(hi) and lead[:len(hi)] == hi
+        exact is None and (lead is None or (len(lead) >= len(hi) and lead[:len(hi)] == hi))
         for exact, lead in sibling_fixes
     )
     numeric_under_hi = {

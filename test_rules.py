@@ -483,6 +483,15 @@ class EvaluateCsafTest(unittest.TestCase):
         doc_hr = make_f5_doc('vers:generic/>=1.5.0|<=1.5.4', fixed_names=['1.5.4-HR1'])
         self.assertIsNone(evaluate_csaf(doc_hr, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='1.5.4')]))
 
+        # Unparseable sibling fixed node ('Release 2' -> exact=None, lead=None) must also block refinement
+        # even when a single numeric sibling fix extends <=1.5.4.
+        doc_unparseable_sib = make_f5_doc('vers:generic/>=1.5.0|<=1.5.4', fixed_names=['1.5.4.1', 'Release 2'])
+        self.assertIsNone(evaluate_csaf(doc_unparseable_sib, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='1.5.4.1')]))
+
+        # Non-numeric fix on an unrelated branch (1.4.2-HR1) must NOT block refinement of <=1.5.4 by 1.5.4.1.
+        doc_other_branch_hr = make_f5_doc('vers:generic/>=1.5.0|<=1.5.4', fixed_names=['1.5.4.1', '1.4.2-HR1'])
+        self.assertIsNotNone(evaluate_csaf(doc_other_branch_hr, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='1.5.4.1')]))
+
         # Exact product_version '17.1.0' widens to <17.1.1 without fix, or <17.1.0.3 with sibling fix.
         doc_exact_unfixed = make_f5_doc('17.1.0', aff_cat='product_version')
         self.assertIsNone(evaluate_csaf(doc_exact_unfixed, [rule(1, kind='deployed', vendor='f5', product='big-ip', minimum_version='17.1.0.3')]))

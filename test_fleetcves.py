@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+import zlib
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -583,7 +584,7 @@ class AdvisoryTest(unittest.TestCase):
             state = kwargs.get('state', 'inbox')
             where, params = app._where(**kwargs)
             join = app._triage_join(state)
-            sql = f'EXPLAIN QUERY PLAN SELECT c.id FROM cves c {join} WHERE {where} ORDER BY c.published DESC, c.id DESC LIMIT 50'
+            sql = f'EXPLAIN QUERY PLAN SELECT c.id FROM cves c {join} WHERE {where} ORDER BY c.published DESC, c.id DESC LIMIT 50'  # noqa: S608
             return ' | '.join(row['detail'] for row in app.rows(sql, params))
 
         self.assertIn('advisory_products_vendor', plan_for(state='inbox', scope='covered'))
@@ -721,6 +722,62 @@ class AdvisoryTest(unittest.TestCase):
         with self.assertRaises(sqlite3.IntegrityError):
             with app.database() as db:
                 db.execute("INSERT INTO triage(cve_id,completed_at,rule_ids) VALUES ('CVE-2026-6001','2026-01-01T00:00:00Z','[1]')")
+
+    def test_remediation_tracking_survives_unverify_and_compact_without_notes(self):
+        self.sync(advisory('CVE-2026-7001'))
+        app.set_disposition('CVE-2026-7001', 'verified')
+        app.set_remediation('CVE-2026-7001', available='patch', approach='patch', status='testing')
+        # Returning to Inbox runs _decision(); remediation fields must be preserved even when notes is empty.
+        app.set_disposition('CVE-2026-7001', None)
+        item = app.advisories(state='all')[0]
+        self.assertEqual(item['remediation_available'], 'patch')
+        self.assertEqual(item['remediation_approach'], 'patch')
+        self.assertEqual(item['remediation_status'], 'testing')
+        # compact_database() must also preserve triage rows that carry remediation tracking.
+        app.compact_database()
+        item = app.advisories(state='all')[0]
+        self.assertEqual(item['remediation_available'], 'patch')
+        self.assertEqual(item['remediation_approach'], 'patch')
+        self.assertEqual(item['remediation_status'], 'testing')
+
+    def test_set_notes_empty_does_not_create_spurious_triage_row(self):
+        self.sync(advisory('CVE-2026-7002'))
+        app.set_notes('CVE-2026-7002', '')
+        self.assertEqual(app.rows('SELECT * FROM triage WHERE cve_id=?', ('CVE-2026-7002',)), [])
+
+    def test_corrupt_zlib_blobs_do_not_break_load_nvd_sync_or_csaf_ingest(self):
+        self.sync(advisory('CVE-2026-7003'))
+        bad_blob = zlib.compress(b'{"id": "CVE-2026-7003"}')[:-4]
+        self.assertIsNone(app._load_raw(bad_blob))
+        with app.database() as db:
+            db.execute('UPDATE advisory_raw SET raw=? WHERE cve_id=?', (bad_blob, 'CVE-2026-7003'))
+        # Re-syncing NVD treats the unreadable blob as changed and overwrites it cleanly.
+        self.sync(advisory('CVE-2026-7003'))
+        self.assertEqual(app.advisory_detail('CVE-2026-7003')['id'], 'CVE-2026-7003')
+
+        app.add_csaf_provider('https://csaf.test/feed/', name='TestCSAF')
+        provider = app.csaf_providers()[0]
+        doc = {
+            'document': {
+                'category': 'csaf_vex', 'title': 'Vendor advisory',
+                'tracking': {'id': 'TEST-2026-7003', 'status': 'final', 'version': '1', 'current_release_date': '2026-01-01T00:00:00Z'},
+                'publisher': {'name': 'Acme'},
+            },
+            'vulnerabilities': [{'cve': 'CVE-2026-7003'}],
+        }
+        self.assertTrue(app.ingest_csaf_document(doc, provider, 'https://csaf.test/feed/a.json'))
+        with app.database() as db:
+            db.execute('UPDATE csaf_document_raw SET raw=?', (bad_blob,))
+        # Re-ingesting the same CSAF document recovers from the corrupt blob instead of raising zlib.error.
+        self.assertTrue(app.ingest_csaf_document(doc, provider, 'https://csaf.test/feed/a.json'))
+
+    def test_request_shutdown_interrupts_sync_all_cleanly(self):
+        app.request_shutdown()
+        self.addCleanup(app.reset_shutdown)
+        with patch.object(app, 'request') as req_mock:
+            results = app.sync_all()
+        self.assertEqual(results, [])
+        req_mock.assert_not_called()
 
 
 class PresentationTest(unittest.TestCase):

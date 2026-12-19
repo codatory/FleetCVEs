@@ -57,6 +57,26 @@ log = logging.getLogger(__name__)
 _request_lock = threading.Lock()
 _sync_lock = threading.Lock()
 _enrich_lock = threading.Lock()
+_shutdown_event = threading.Event()
+
+
+class SyncCancelled(Exception):
+    """Raised internally when a cooperative shutdown interrupts a background sync."""
+
+
+def request_shutdown() -> None:
+    """Signal running background sync/enrichment loops to stop cleanly at the next safe boundary."""
+    _shutdown_event.set()
+
+
+def reset_shutdown() -> None:
+    """Clear any previous shutdown signal (e.g. on server startup)."""
+    _shutdown_event.clear()
+
+
+def _check_cancelled() -> None:
+    if _shutdown_event.is_set():
+        raise SyncCancelled('Background sync interrupted by shutdown')
 
 
 def now() -> str:
@@ -87,10 +107,10 @@ def _unpack_raw(value: bytes | bytearray | memoryview | str | None) -> str | Non
 
 
 def _load_raw(value: bytes | bytearray | memoryview | str | None) -> Any:
-    text = _unpack_raw(value)
-    if not text:
-        return None
     try:
+        text = _unpack_raw(value)
+        if not text:
+            return None
         return json.loads(text)
     except (ValueError, zlib.error):
         return None
@@ -230,8 +250,8 @@ def _migrate_v0_to_v1(db: sqlite3.Connection) -> None:
         published TEXT, modified TEXT, products TEXT NOT NULL DEFAULT '',
         sources TEXT NOT NULL DEFAULT 'nvd' CHECK(sources IN ('nvd', 'csaf', 'nvd,csaf')))''')
     db.execute(
-        f'INSERT INTO cves_v1(id, description, severity, published, modified, products, sources) '
-        f"SELECT id, description, severity, published, modified, COALESCE({products_expr}, ''), {sources_expr} FROM cves"  # noqa: S608
+        f'''INSERT INTO cves_v1(id, description, severity, published, modified, products, sources)
+            SELECT id, description, severity, published, modified, COALESCE({products_expr}, ''), {sources_expr} FROM cves'''  # noqa: S608
     )
     db.execute('DROP TABLE cves')
     db.execute('ALTER TABLE cves_v1 RENAME TO cves')
@@ -631,7 +651,9 @@ def _pace(interval: float) -> None:
             except ValueError:
                 delay = 0.0
             if delay > 0:
+                _check_cancelled()
                 time.sleep(delay)
+            _check_cancelled()
             handle.seek(0)
             handle.truncate()
             handle.write(f'{time.time():.6f}')
@@ -850,7 +872,12 @@ def _decision(
     product_aliases: dict[tuple[str, str], str] | None = None,
 ) -> None:
     """Update automatic filing for an advisory while keeping triage sparse (no empty inbox rows)."""
-    record = db.execute('SELECT notes,completed_at,disposition,rule_ids FROM triage WHERE cve_id=?', (ident,)).fetchone()
+    record = db.execute(
+        '''SELECT notes,completed_at,disposition,rule_ids,
+                  remediation_available,remediation_approach,remediation_status
+           FROM triage WHERE cve_id=?''',
+        (ident,),
+    ).fetchone()
     if record and (record['completed_at'] or record['disposition'] == 'verified'):
         return
     result = _evaluate(db, ident, raw, rules, monitored, vendor_aliases, product_aliases)
@@ -866,7 +893,11 @@ def _decision(
             ((rule_id, ident) for rule_id in ids),
         )
     elif record is not None:
-        if record['notes']:
+        has_manual = bool(
+            record['notes'] or record['remediation_available']
+            or record['remediation_approach'] or record['remediation_status']
+        )
+        if has_manual:
             db.execute('UPDATE triage SET rule_ids=NULL,reason=NULL,evaluated_at=NULL WHERE cve_id=?', (ident,))
             db.execute('DELETE FROM triage_rules WHERE cve_id=?', (ident,))
         else:
@@ -886,15 +917,18 @@ def sync_advisories(on_progress=None):
             start = end
         total = 0
         while True:
+            _check_cancelled()
             window_end = min(start + timedelta(days=119), end) if start else None
             params: dict[str, Any] = {'resultsPerPage': 2000}
             if start is not None and window_end is not None:
                 params.update(lastModStartDate=start.isoformat(timespec='milliseconds').replace('+00:00', 'Z'),
                               lastModEndDate=window_end.isoformat(timespec='milliseconds').replace('+00:00', 'Z'))
-            index = int(rows("SELECT value FROM metadata WHERE key='advisory_page_index'")[0]['value']) if not start and crawl else 0
+            index_row = rows("SELECT value FROM metadata WHERE key='advisory_page_index'") if not start and crawl else []
+            index = int(index_row[0]['value']) if index_row else 0
             window_label = f'{start.isoformat()} through {window_end.isoformat()}' if start is not None and window_end is not None else 'initial crawl'
             log.info('NVD %s: starting at offset %s', window_label, index)
             while True:
+                _check_cancelled()
                 data = request('cves/2.0', {**params, 'startIndex': index})
                 items = data.get('vulnerabilities') or []
                 count = data.get('totalResults', 0)
@@ -922,7 +956,11 @@ def sync_advisories(on_progress=None):
                             '',
                         )
                         old = db.execute('SELECT raw FROM advisory_raw WHERE cve_id=?', (ident,)).fetchone()
-                        if old and _unpack_raw(old['raw']) == raw:
+                        try:
+                            unchanged = bool(old) and _unpack_raw(old['raw']) == raw
+                        except (zlib.error, UnicodeDecodeError):
+                            unchanged = False
+                        if unchanged:
                             continue
                         matches = _matches_with_source(cve, v_aliases, p_aliases)
                         has_nvd_cpe = any(src == 'nvd_cpe' for _, _, src in matches)
@@ -1103,8 +1141,12 @@ def ingest_csaf_document(document: dict[str, Any], provider: dict[str, Any], url
         stored = db.execute('''SELECT d.id, r.raw FROM csaf_documents d
             LEFT JOIN csaf_document_raw r ON r.doc_id = d.id
             WHERE d.doc_key=?''', (doc_key,)).fetchone()
-        if stored and _unpack_raw(stored['raw']) == raw:
-            return False
+        if stored:
+            try:
+                if _unpack_raw(stored['raw']) == raw:
+                    return False
+            except (zlib.error, UnicodeDecodeError):
+                pass
         cve_matches = [
             candidate for candidate in metadata['cve_ids']
             if db.execute("SELECT 1 FROM cves WHERE id=? AND sources IN ('nvd', 'nvd,csaf')", (candidate,)).fetchone()
@@ -1220,6 +1262,7 @@ def sync_csaf_provider(provider, on_progress=None):
             on_progress('csaf', provider_name, 0, total_due, 0, 0)
         last_log = time.monotonic()
         for url in due_urls:
+            _check_cancelled()
             fetched += 1
             try:
                 csaf.validate_url(url, allow_private_host=configured_host)
@@ -1228,6 +1271,8 @@ def sync_csaf_provider(provider, on_progress=None):
                     failed += 1
                 elif ingest_csaf_document(document, provider, url):
                     ingested += 1
+            except SyncCancelled:
+                raise
             except HTTPError as exc:
                 failed += 1
                 if exc.code == 429 or exc.code >= 500:
@@ -1387,22 +1432,31 @@ def sync_all(force: bool = False, on_progress: Callable[..., Any] | None = None)
     try:
         count = sync_advisories(on_progress)
         results.append({'source': 'nvd', 'count': count, 'failed': 0, 'error': None})
+    except SyncCancelled:
+        log.info('NVD sync cancelled by shutdown')
+        return results
     except Exception as exc:
         log.exception('NVD sync failed')
         results.append({'source': 'nvd', 'count': 0, 'failed': 0, 'error': str(exc)})
     finally:
         # Always reconcile even after a partial NVD sync so committed pages link to CSAF docs.
-        try:
-            reconcile_csaf()
-        except Exception:
-            log.exception('CSAF reconciliation failed')
+        if not _shutdown_event.is_set():
+            try:
+                reconcile_csaf()
+            except Exception:
+                log.exception('CSAF reconciliation failed')
     for provider in [row for row in csaf_providers() if row['enabled']]:
+        if _shutdown_event.is_set():
+            return results
         if not force and not _provider_due(provider):
             continue
         try:
             fetched, ingested, failed = sync_csaf_provider(provider, on_progress)
             results.append({'source': 'csaf', 'name': provider['name'], 'count': ingested, 'failed': failed,
                             'error': f'{failed} document(s) failed' if failed else None})
+        except SyncCancelled:
+            log.info('CSAF sync cancelled by shutdown')
+            return results
         except Exception as exc:
             log.exception('CSAF provider %s sync failed', provider['base_url'])
             try:
@@ -1932,6 +1986,8 @@ def enrich_advisories(
         last_id = ''
         scanned = 0
         while True:
+            if _shutdown_event.is_set():
+                return {'learned_vendors': 0, 'learned_products': 0, 'enriched_cves': 0, 'suggestions': 0}
             with database() as db:
                 batch = db.execute(
                     '''SELECT c.id, r.raw FROM cves c
@@ -1981,6 +2037,13 @@ def enrich_advisories(
                 ).fetchone()[0]
             processed = 0
             while True:
+                if _shutdown_event.is_set():
+                    return {
+                        'learned_vendors': len(learned_vendors),
+                        'learned_products': len(learned_products),
+                        'enriched_cves': enriched_cves,
+                        'suggestions': 0,
+                    }
                 with database() as db:
                     batch = db.execute(
                         '''SELECT c.id, r.raw FROM cves c
@@ -2040,6 +2103,13 @@ def enrich_advisories(
             csaf_last_id = ''
             csaf_processed = 0
             while True:
+                if _shutdown_event.is_set():
+                    return {
+                        'learned_vendors': len(learned_vendors),
+                        'learned_products': len(learned_products),
+                        'enriched_cves': enriched_cves,
+                        'suggestions': 0,
+                    }
                 with database() as db:
                     batch = db.execute(
                         '''SELECT c.id, r.raw FROM cves c
@@ -2589,7 +2659,9 @@ def set_notes(cve_id: str, notes: str) -> None:
                    FROM triage WHERE cve_id=?''',
                 (cve_id,),
             ).fetchone()
-            if (row and row['completed_at'] is None and row['disposition'] is None and row['rule_ids'] is None
+            if row is None:
+                return
+            if (row['completed_at'] is None and row['disposition'] is None and row['rule_ids'] is None
                     and not row['remediation_available'] and not row['remediation_approach'] and not row['remediation_status']):
                 db.execute('DELETE FROM triage WHERE cve_id=?', (cve_id,))
                 return
@@ -2976,7 +3048,13 @@ def compact_database(drop_legacy: bool = False) -> tuple[int, int]:
     initialize()
     size_before = DB_PATH.stat().st_size if DB_PATH.exists() else 0
     with database() as db:
-        db.execute("DELETE FROM triage WHERE notes='' AND completed_at IS NULL AND disposition IS NULL AND rule_ids IS NULL")
+        db.execute(
+            '''DELETE FROM triage
+               WHERE notes='' AND completed_at IS NULL AND disposition IS NULL AND rule_ids IS NULL
+                 AND COALESCE(remediation_available, '') = ''
+                 AND COALESCE(remediation_approach, '') = ''
+                 AND COALESCE(remediation_status, '') = '' '''
+        )
     for table, pk, start_pk in (('advisory_raw', 'cve_id', ''), ('csaf_document_raw', 'doc_id', 0)):
         last_pk: Any = start_pk
         while True:
